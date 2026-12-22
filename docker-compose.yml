@@ -56,10 +56,9 @@ services:
       - http
       - app:8080
       - --url=${NGROK_DOMAIN}
+      - --inspect=false
     environment:
       - NGROK_AUTHTOKEN=${NGROK_AUTHTOKEN}
-    ports:
-      - "4040:4040"
     depends_on:
       - app
     networks:
