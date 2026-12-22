@@ -16,7 +16,7 @@ REDIS_STATION_CACHE_KEY = "train:station_list"
 REDIS_STATION_CACHE_KEY_LEGACY = "korail:station_list"
 REDIS_STATION_CACHE_TTL = 86400  # 24 hours
 
-# Fallback static list (snapshot from Korail API on 2026-06-02).
+# Fallback static list (snapshot from Korail mobile stationdata API on 2026-12-22).
 # Used only when both Redis cache and API request fail.
 FALLBACK_STATIONS = {
     "가남", "가평", "각계", "감곡장호원", "강경", "강구", "강릉", "강진",
@@ -49,7 +49,7 @@ FALLBACK_STATIONS = {
     "제천", "조성", "조치원", "주덕", "죽변", "중리", "증평", "지탄",
     "지평", "진례", "진부(오대산)", "진상", "진영", "진주", "창원", "창원중앙",
     "천안", "천안아산", "철암", "청도", "청량리", "청리", "청소", "청주",
-    "청주공항", "청평", "추암", "추풍령", "춘양", "춘천", "충주", "태백",
+    "청주공항", "청평", "추암", "추전", "추풍령", "춘양", "춘천", "충주", "태백",
     "태화강", "퇴계원", "판교(경기)", "판교(충남)", "평내호평", "평창", "평택", "평택지제",
     "평해", "포항", "풍기", "하동", "하양", "한림정", "함안", "함열",
     "함창", "함평", "합덕", "해남", "행신", "향남", "현동", "홍성",
@@ -105,7 +105,7 @@ class StationManager:
             response = requests.get(
                 KORAIL_STATION_DB_URL,
                 headers={
-                    'User-Agent': 'Dalvik/2.1.0 (Linux; U; Android 5.1.1; Nexus 4 Build/LMY48T)'
+                    'User-Agent': 'korailtalk'
                 },
                 timeout=10
             )
