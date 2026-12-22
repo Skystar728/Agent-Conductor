@@ -193,8 +193,9 @@ class TestNaturalLanguageReservation(unittest.TestCase):
             mock_start.assert_called_once_with(chat_id, session)
 
     def test_natural_callback_cancel_resets_session(self):
-        """Clicking NL_CANCEL resets user session and sends cancellation notice."""
+        """Clicking NL_CANCEL resets user session and sends cancellation notice when idle."""
         chat_id = 12345
+        self.storage.get_running_reservation.return_value = None
         session = UserSession(
             chat_id=chat_id,
             in_progress=True,
@@ -203,9 +204,33 @@ class TestNaturalLanguageReservation(unittest.TestCase):
         )
 
         self.conv_handler.handle_natural_callback(chat_id, "NL_CANCEL", session)
+        self.reservation.cancel_reservation.assert_not_called()
+        self.storage.clear_user_credentials.assert_called_once_with(chat_id)
         self.assertFalse(session.in_progress)
         self.assertEqual(session.last_action, 0)
         self.assertEqual(self.telegram.send_message.call_args[0], (chat_id, Messages.CANCELLED_BY_USER))
+
+    def test_natural_callback_cancel_stops_running_reservation(self):
+        """Clicking NL_CANCEL while a reservation process is running terminates it cleanly."""
+        chat_id = 12345
+        self.storage.get_running_reservation.return_value = MagicMock(process_id=4321)
+        self.reservation.cancel_reservation.return_value = True
+        session = UserSession(
+            chat_id=chat_id,
+            in_progress=True,
+            process_id=4321,
+            last_action=UserProgress.NATURAL_INPUT_CONFIRMATION,
+            credentials=UserCredentials("010-1234-5678", "password123"),
+            train_info={"nl_slots": {"src_locate": "서울"}}
+        )
+
+        self.conv_handler.handle_natural_callback(chat_id, "NL_CANCEL", session)
+        self.reservation.cancel_reservation.assert_called_once_with(chat_id)
+        self.storage.clear_user_credentials.assert_called_once_with(chat_id)
+        self.assertFalse(session.in_progress)
+        self.assertIsNone(session.credentials)
+        # ReservationService already notifies the user when cancel_reservation returns True
+        self.telegram.send_message.assert_not_called()
 
 
 if __name__ == '__main__':

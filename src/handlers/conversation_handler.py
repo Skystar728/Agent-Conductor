@@ -1143,10 +1143,16 @@ class ConversationHandler:
         logger.info(f"🔘 [Natural Language Callback] chat_id={chat_id}, callback_data='{callback_data}'")
 
         if callback_data == "NL_CANCEL":
-            session.reset()
+            has_running = bool(self.storage.get_running_reservation(chat_id)) or (
+                bool(session.process_id) and session.process_id != 9999999
+            )
+            cancelled = self.reservation.cancel_reservation(chat_id) if has_running else False
+            session.reset(keep_credentials=False)
             self.storage.save_user_session(session)
-            markup = self.telegram.build_inline_keyboard([[("🚀 새 여정 시작 (/start)", "/start")]])
-            self.telegram.send_message(chat_id, Messages.CANCELLED_BY_USER, reply_markup=markup)
+            self.storage.clear_user_credentials(chat_id)
+            if not cancelled:
+                markup = self.telegram.build_inline_keyboard([[("🚀 새 여정 시작 (/start)", "/start")]])
+                self.telegram.send_message(chat_id, Messages.CANCELLED_BY_USER, reply_markup=markup)
             return
 
         slots = dict(session.train_info.get("nl_slots", {}))
