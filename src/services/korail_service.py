@@ -38,6 +38,8 @@ class TrainService:
         self._last_waf_cooldown_seconds: int = settings.WAF_COOLDOWN_SECONDS
         self._waf_needs_fresh_session: bool = False
         self._expired_departure: bool = False
+        self._target_dep_date: Optional[str] = None
+        self._target_dep_time: Optional[str] = None
         self._in_maintenance: bool = False
         self._maintenance_notified: bool = False
         self.error_listener = None
@@ -47,14 +49,37 @@ class TrainService:
         # Log class methods to verify correct version is loaded
         logger.debug(f"TrainService initialized with methods: {[m for m in dir(self) if not m.startswith('_')]}")
 
+    def _get_adaptive_interval_bounds(self) -> tuple:
+        """Compute (min_sec, max_sec) pacing bounds based on proximity to target departure in KST."""
+        base_min = settings.TRAIN_SEARCH_MIN_INTERVAL
+        base_max = settings.TRAIN_SEARCH_MAX_INTERVAL
+        if not self._target_dep_date:
+            return base_min, base_max
+        try:
+            kst = timezone(timedelta(hours=9))
+            now_kst = datetime.now(kst)
+            year = int(self._target_dep_date[:4])
+            month = int(self._target_dep_date[4:6])
+            day = int(self._target_dep_date[6:8])
+            t = (self._target_dep_time or "000000").ljust(6, "0")
+            hh = min(23, int(t[:2]))
+            mm = min(59, int(t[2:4]))
+            target_dt = datetime(year, month, day, hh, mm, 0, tzinfo=kst)
+            hours_until = (target_dt - now_kst).total_seconds() / 3600.0
+            if hours_until > 48.0:
+                return max(base_min, 15.0), max(base_max, 25.0)
+            if hours_until > 12.0:
+                return max(base_min, 6.0), max(base_max, 10.0)
+            return base_min, base_max
+        except (ValueError, TypeError, IndexError):
+            return base_min, base_max
+
     def get_sleep_interval(self) -> float:
-        """Get the current sleep interval (normal interval with jitter or error backoff)."""
+        """Get the current sleep interval (adaptive jitter or active cooldown/backoff)."""
         if self._current_search_interval is not None:
             return self._current_search_interval
-        return random.uniform(
-            settings.TRAIN_SEARCH_MIN_INTERVAL,
-            settings.TRAIN_SEARCH_MAX_INTERVAL,
-        )
+        low, high = self._get_adaptive_interval_bounds()
+        return random.uniform(low, high)
 
     @staticmethod
     def _get_status_code(error: Exception) -> Optional[int]:
@@ -737,10 +762,15 @@ class TrainService:
         if not self._logged_in:
             raise ValueError("Must login before searching")
 
-        attempts = 0
+        self._target_dep_date = dep_date
+        self._target_dep_time = dep_time
+        self._expired_departure = False
+
+        low, high = self._get_adaptive_interval_bounds()
         logger.info(
             f"Starting reservation loop: {src_locate} -> {dst_locate} "
-            f"on {dep_date} at {dep_time} for {passenger_count} passengers ({seat_strategy} seating)"
+            f"on {dep_date} at {dep_time} for {passenger_count} passengers "
+            f"({seat_strategy} seating, pacing={low:.1f}~{high:.1f}s)"
         )
 
         if seat_strategy == "consecutive":

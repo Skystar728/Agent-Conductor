@@ -257,3 +257,32 @@ def test_past_departure_window_stops_loop_immediately() -> None:
     korail.search_train.assert_not_called()
 
 
+def test_adaptive_pacing_scales_with_departure_proximity() -> None:
+    from datetime import datetime, timedelta, timezone
+
+    kst = timezone(timedelta(hours=9))
+    now = datetime.now(kst)
+    service = KorailService()
+
+    # > 48h ahead -> relaxed 15~25s
+    far = now + timedelta(hours=72)
+    service._target_dep_date = far.strftime("%Y%m%d")
+    service._target_dep_time = far.strftime("%H%M00")
+    assert service._get_adaptive_interval_bounds() == (15.0, 25.0)
+
+    # 12h ~ 48h ahead -> moderate 6~10s
+    mid = now + timedelta(hours=24)
+    service._target_dep_date = mid.strftime("%Y%m%d")
+    service._target_dep_time = mid.strftime("%H%M00")
+    assert service._get_adaptive_interval_bounds() == (6.0, 10.0)
+
+    # <= 12h ahead -> fast base interval
+    near = now + timedelta(hours=3)
+    service._target_dep_date = near.strftime("%Y%m%d")
+    service._target_dep_time = near.strftime("%H%M00")
+    assert service._get_adaptive_interval_bounds() == (
+        settings.TRAIN_SEARCH_MIN_INTERVAL,
+        settings.TRAIN_SEARCH_MAX_INTERVAL,
+    )
+
+
