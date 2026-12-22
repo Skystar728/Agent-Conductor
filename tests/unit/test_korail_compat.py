@@ -103,7 +103,7 @@ class TestKorailClientProtocol:
         assert KorailClient708 is KorailClient
 
     def test_search_train_posts_form_data_with_7_0_10_and_v2_token(self):
-        client = KorailClient("user@example.com", "pw", auto_login=False)
+        client = KorailClient("user@example.com", "pw", auto_login=False, enable_netfunnel=False)
         mock_resp = MagicMock()
         mock_resp.status_code = 200
         mock_resp.text = json.dumps({"strResult": "FAIL", "h_msg_cd": "P100", "h_msg_txt": "No results"})
@@ -122,7 +122,7 @@ class TestKorailClientProtocol:
             assert kwargs["headers"]["x-dynapath-m-token"].startswith("201")
 
     def test_reserve_uses_post_form_data_with_7_0_10_and_v2_token(self):
-        client = KorailClient("user@example.com", "pw", auto_login=False)
+        client = KorailClient("user@example.com", "pw", auto_login=False, enable_netfunnel=False)
         mock_train = MagicMock()
         mock_train.has_seat.return_value = True
         mock_train.has_general_seat.return_value = True
@@ -183,7 +183,49 @@ class TestKorailClientProtocol:
             assert kwargs["timeout"] == KorailClient.REQUEST_TIMEOUT
 
     def test_close_releases_http_session(self):
-        client = KorailClient("user@example.com", "pw", auto_login=False)
+        client = KorailClient("user@example.com", "pw", auto_login=False, enable_netfunnel=False)
         with patch.object(client._session, "close") as mock_close:
             client.close()
             mock_close.assert_called_once()
+
+
+class TestNetFunnelClient:
+    def test_parse_netfunnel_response_and_enter_releases_slot(self):
+        from utils.netfunnel import NetFunnelClient, parse_netfunnel_response
+
+        code, fields, node = parse_netfunnel_response(
+            "NetFunnel.gControl.result='5101:200:key=ABC123&ip=rnf2.letskorail.com&port=443&ttl=2';"
+        )
+        assert code == 200
+        assert fields["key"] == "ABC123"
+        assert node == "https://rnf2.letskorail.com"
+
+        session = MagicMock()
+        admit_resp = MagicMock(
+            status_code=200,
+            text="NetFunnel.gControl.result='5101:200:key=ABC123&ip=nf.letskorail.com&port=443';",
+        )
+        complete_resp = MagicMock(status_code=200, text="5004:200:")
+        session.post.side_effect = [admit_resp, complete_resp]
+
+        nf = NetFunnelClient(session, enabled=True)
+        with nf.enter("act_8"):
+            pass
+
+        assert session.post.call_count == 2
+        assert "opcode=5101" in session.post.call_args_list[0][0][0]
+        assert "aid=act_8" in session.post.call_args_list[0][0][0]
+        assert "opcode=5004" in session.post.call_args_list[1][0][0]
+        assert "key=ABC123" in session.post.call_args_list[1][0][0]
+
+    def test_netfunnel_fails_open_on_network_error(self):
+        from utils.netfunnel import NetFunnelClient
+
+        session = MagicMock()
+        session.post.side_effect = RuntimeError("timeout")
+        nf = NetFunnelClient(session, enabled=True)
+
+        entered = False
+        with nf.enter("act_8"):
+            entered = True
+        assert entered is True

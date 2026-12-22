@@ -19,6 +19,10 @@ from secrets import token_bytes
 from typing import List, Optional, Tuple
 
 import requests
+try:
+    from curl_cffi import requests as curl_requests
+except ImportError:
+    curl_requests = None
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 
@@ -38,8 +42,16 @@ from korail2 import (
 )
 from korail2.korail2 import Reservation, Train
 from utils.logger import get_logger
+from utils.netfunnel import (
+    NETFUNNEL_ACTION_INQUIRY,
+    NETFUNNEL_ACTION_RESERVE,
+    NetFunnelClient,
+)
 
 logger = get_logger(__name__)
+
+# TLS/HTTP2 impersonation profile matching Android Korail+ clients when curl_cffi is installed
+TLS_IMPERSONATE_PROFILE = "chrome131_android"
 
 # Constants for Korail+ 7.0.10
 API_HOST = "smart.letskorail.com"
@@ -212,8 +224,19 @@ class KorailClient(BaseKorail):
         korail_pw: str,
         auto_login: bool = True,
         want_feedback: bool = False,
+        enable_netfunnel: bool = True,
     ):
-        self._session = requests.session()
+        self._using_curl_cffi = False
+        if curl_requests is not None:
+            try:
+                self._session = curl_requests.Session(impersonate=TLS_IMPERSONATE_PROFILE)
+                self._using_curl_cffi = True
+            except Exception as err:
+                logger.warning(f"curl_cffi Session init failed ({err}), falling back to requests.Session")
+                self._session = requests.session()
+        else:
+            self._session = requests.session()
+
         self._session.headers.update(
             {
                 "User-Agent": "korailtalk",
@@ -224,6 +247,7 @@ class KorailClient(BaseKorail):
         )
         self._device_id = generate_synthetic_android_id()
         self._engine = DynaPathV2Engine()
+        self._netfunnel = NetFunnelClient(self._session, enabled=enable_netfunnel)
         self.korail_id = korail_id
         self.korail_pw = korail_pw
         self.want_feedback = want_feedback
@@ -269,13 +293,25 @@ class KorailClient(BaseKorail):
         return headers, sid
 
     @staticmethod
-    def _parse_response_json(response: requests.Response) -> dict:
+    def _decode_response_text(response) -> str:
+        """Decode response body as UTF-8 when charset is omitted/latin-1 (works with requests & curl_cffi)."""
+        raw_content = getattr(response, "content", None)
+        if isinstance(raw_content, (bytes, bytearray)) and raw_content:
+            try:
+                return raw_content.decode("utf-8")
+            except UnicodeDecodeError:
+                pass
+        return getattr(response, "text", "") or ""
+
+    @classmethod
+    def _parse_response_json(cls, response) -> dict:
         """Parse JSON response and surface HTTP/WAF errors cleanly with status_code."""
+        body_text = cls._decode_response_text(response)
         try:
-            payload = json.loads(response.text)
+            payload = json.loads(body_text)
         except (ValueError, TypeError) as exc:
             err = KorailError(
-                f"Invalid JSON response (HTTP {response.status_code}): {response.text[:200]}",
+                f"Invalid JSON response (HTTP {response.status_code}): {body_text[:200]}",
                 f"HTTP_{response.status_code}",
             )
             err.status_code = response.status_code
@@ -351,11 +387,12 @@ class KorailClient(BaseKorail):
         }
 
         r = self._session.post(KORAIL_LOGIN, data=data, headers=headers, timeout=self.REQUEST_TIMEOUT)
+        body_text = self._decode_response_text(r)
         try:
-            j = json.loads(r.text)
+            j = json.loads(body_text)
         except (ValueError, TypeError):
             self.logined = False
-            logger.warning(f"Korail login failed with non-JSON response (HTTP {r.status_code}): {r.text[:200]}")
+            logger.warning(f"Korail login failed with non-JSON response (HTTP {r.status_code}): {body_text[:200]}")
             return False
 
         if j.get("strResult") == "SUCC" and j.get("strMbCrdNo"):
@@ -430,7 +467,8 @@ class KorailClient(BaseKorail):
             "mbCrdNo": self.membership_number or "",
         }
 
-        r = self._session.post(url, data=data, headers=headers, timeout=self.REQUEST_TIMEOUT)
+        with self._netfunnel.enter(NETFUNNEL_ACTION_INQUIRY):
+            r = self._session.post(url, data=data, headers=headers, timeout=self.REQUEST_TIMEOUT)
         j = self._parse_response_json(r)
 
         if self._result_check(j):
@@ -542,7 +580,8 @@ class KorailClient(BaseKorail):
         for idx, psg in enumerate(passengers, 1):
             data.update(psg.get_dict(idx))
 
-        r = self._session.post(url, data=data, headers=headers, timeout=self.REQUEST_TIMEOUT)
+        with self._netfunnel.enter(NETFUNNEL_ACTION_RESERVE):
+            r = self._session.post(url, data=data, headers=headers, timeout=self.REQUEST_TIMEOUT)
         j = self._parse_response_json(r)
         if self._result_check(j):
             rsv_id = j.get("h_pnr_no")
