@@ -343,18 +343,25 @@ class BackgroundReservationProcess:
 
             else:
                 logger.warning("Reservation failed - no result")
-                if self.korail.is_waf_max_exceeded():
-                    cooldown_min = max(1, int(settings.WAF_COOLDOWN_SECONDS // 60))
+                if self.korail.is_departure_expired():
+                    message = (
+                        f"⏰ 목표 출발 시각({self.dep_date} ~ {self.max_dep_time})이 지나 "
+                        f"예약 탐색을 자동 종료했습니다.\n\n"
+                        f"새 일정을 찾으시려면 /start 를 입력해 주세요."
+                    )
+                    self._send_callback(message, status=1)
+                elif self.korail.is_waf_max_exceeded():
+                    cooldown_min = max(1, int(self.korail.last_waf_cooldown_seconds // 60))
                     message = f"""🛑 철도 시스템 방화벽 제한 지속으로 탐색 자동 중단
 
-{cooldown_min}분 쿨다운 후 재시도했으나 여전히 차단이 유지되고 있습니다.
+단계적 쿨다운(마지막 {cooldown_min}분) 후 재시도했으나 여전히 차단이 유지되고 있습니다.
 감지 오류: {self.korail.last_waf_error}
 
 추가 요청을 막기 위해 세션에서 로그아웃하고 예약 탐색을 종료했습니다.
 
 💡 조치 방법:
 1. 집 공유기 재부팅(또는 MAC 변경)으로 새 공인 IP를 받으시거나
-2. 다른 네트워크 환경으로 전환 후 /start로 다시 시도해주세요."""
+2. 잠시(30분~1시간) 대기 후 /start로 다시 시도해주세요."""
                     self._send_callback(message, status=1)
                 else:
                     message = """
@@ -838,15 +845,15 @@ class BackgroundReservationProcess:
 """
 
     def _on_waf_block(self, err_str: str, block_count: int) -> None:
-        """Handle WAF block detection by notifying user and entering cooldown."""
-        cooldown_min = max(1, int(settings.WAF_COOLDOWN_SECONDS // 60))
-        if block_count == 1:
-            msg = f"""⚠️ 철도 모바일 방화벽 제한 감지 (Agent-Conductor 서킷 브레이커)
+        """Handle WAF block detection by notifying user and entering stepped cooldown."""
+        if block_count < settings.WAF_MAX_CONSECUTIVE_BLOCKS:
+            cooldown_min = max(1, int(self.korail.last_waf_cooldown_seconds // 60))
+            msg = f"""⚠️ 철도 모바일 방화벽 제한 감지 ({block_count}차 서킷 브레이커)
 
-철도 보안 시스템에 의해 일시적인 요청 제한(403)이 발생했습니다.
+철도 보안 시스템에 의해 일시적인 요청 제한(403/-2000)이 발생했습니다.
 IP 차단 연장을 방지하기 위해 {cooldown_min}분 동안 탐색을 일시 중단(쿨다운)합니다.
 
-⏱ {cooldown_min}분 후 1회 안전하게 재시도합니다.
+⏱ {cooldown_min}분 후 새 세션으로 1회 안전하게 재시도합니다.
 💡 즉시 취소하시려면 /cancel을 입력하세요."""
             self._send_callback(msg, status=2)
 

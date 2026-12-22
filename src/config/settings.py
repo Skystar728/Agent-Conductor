@@ -23,8 +23,8 @@ class Settings:
     TRAIN_ADMIN_USER_ID: Optional[str] = os.environ.get('TRAIN_USERID') or os.environ.get('USERID')
     TRAIN_ADMIN_PASSWORD: Optional[str] = os.environ.get('TRAIN_USERPW') or os.environ.get('USERPW')
     TRAIN_SEARCH_INTERVAL: float = float(os.environ.get('TRAIN_SEARCH_INTERVAL') or os.environ.get('SEARCH_INTERVAL', '2.5'))  # seconds
-    TRAIN_SEARCH_MIN_INTERVAL: float = float(os.environ.get('TRAIN_SEARCH_MIN_INTERVAL') or os.environ.get('KORAIL_SEARCH_MIN_INTERVAL', '2.5'))
-    TRAIN_SEARCH_MAX_INTERVAL: float = float(os.environ.get('TRAIN_SEARCH_MAX_INTERVAL') or os.environ.get('KORAIL_SEARCH_MAX_INTERVAL', '4.0'))
+    TRAIN_SEARCH_MIN_INTERVAL: float = float(os.environ.get('TRAIN_SEARCH_MIN_INTERVAL') or os.environ.get('KORAIL_SEARCH_MIN_INTERVAL', '3.5'))
+    TRAIN_SEARCH_MAX_INTERVAL: float = float(os.environ.get('TRAIN_SEARCH_MAX_INTERVAL') or os.environ.get('KORAIL_SEARCH_MAX_INTERVAL', '5.5'))
     TRAIN_STATION_LIST_URL: str = "https://smart.letskorail.com/classes/com.korail.mobile.common.stationdata"
     TRAIN_PAYMENT_URL: str = "https://www.korail.com/ticket/myticket/list"
 
@@ -114,9 +114,17 @@ class Settings:
     REDIS_RETRY_ON_TIMEOUT: bool = True
     REDIS_MAX_CONNECTIONS: int = 50
 
-    # WAF / Bot Mitigation Circuit Breaker
-    WAF_COOLDOWN_SECONDS: int = int(os.environ.get('WAF_COOLDOWN_SECONDS', '180'))  # 3 minutes cooldown
-    WAF_MAX_CONSECUTIVE_BLOCKS: int = int(os.environ.get('WAF_MAX_CONSECUTIVE_BLOCKS', '2'))
+    # Anti-block periodic micro-breaks during extended searches
+    MICRO_BREAK_EVERY_ATTEMPTS: int = int(os.environ.get('MICRO_BREAK_EVERY_ATTEMPTS', '200'))
+    MICRO_BREAK_MIN_SECONDS: float = float(os.environ.get('MICRO_BREAK_MIN_SECONDS', '60.0'))
+    MICRO_BREAK_MAX_SECONDS: float = float(os.environ.get('MICRO_BREAK_MAX_SECONDS', '120.0'))
+
+    # WAF / Bot Mitigation Circuit Breaker (stepped cooldown: 15m -> 30m before abort)
+    WAF_COOLDOWN_SECONDS: int = int(os.environ.get('WAF_COOLDOWN_SECONDS', '900'))  # 15 minutes initial cooldown
+    WAF_COOLDOWN_SCHEDULE: list[int] = [
+        int(x.strip()) for x in os.environ.get('WAF_COOLDOWN_SCHEDULE', '900,1800').split(',') if x.strip()
+    ]
+    WAF_MAX_CONSECUTIVE_BLOCKS: int = int(os.environ.get('WAF_MAX_CONSECUTIVE_BLOCKS', '3'))
     RATE_LIMIT_COOLDOWN_SECONDS: int = int(os.environ.get('RATE_LIMIT_COOLDOWN_SECONDS', '10'))  # 10s cooldown for 429/temporary traffic
     MAINTENANCE_CHECK_MIN_INTERVAL: float = float(os.environ.get('MAINTENANCE_CHECK_MIN_INTERVAL', '180.0'))  # 3 minutes
     MAINTENANCE_CHECK_MAX_INTERVAL: float = float(os.environ.get('MAINTENANCE_CHECK_MAX_INTERVAL', '300.0'))  # 5 minutes

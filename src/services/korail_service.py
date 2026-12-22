@@ -1,5 +1,6 @@
 import random
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Optional, List
 from requests.exceptions import RequestException
 from korail2 import (
@@ -34,6 +35,9 @@ class TrainService:
         self._traffic_congestion_count: int = 0
         self._waf_block_count: int = 0
         self._last_waf_error: str = ""
+        self._last_waf_cooldown_seconds: int = settings.WAF_COOLDOWN_SECONDS
+        self._waf_needs_fresh_session: bool = False
+        self._expired_departure: bool = False
         self._in_maintenance: bool = False
         self._maintenance_notified: bool = False
         self.error_listener = None
@@ -146,6 +150,53 @@ class TrainService:
         """Check if consecutive WAF blocks reached or exceeded maximum allowed threshold."""
         return self._waf_block_count >= settings.WAF_MAX_CONSECUTIVE_BLOCKS
 
+    def get_waf_cooldown_seconds(self, block_count: int) -> float:
+        """Return stepped WAF cooldown duration (e.g. 15m -> 30m) for the given block count."""
+        schedule = getattr(settings, 'WAF_COOLDOWN_SCHEDULE', None)
+        if schedule:
+            idx = max(0, min(block_count - 1, len(schedule) - 1))
+            return float(schedule[idx])
+        return float(settings.WAF_COOLDOWN_SECONDS)
+
+    def is_departure_expired(self) -> bool:
+        """Check if search stopped because the target departure window already passed."""
+        return self._expired_departure
+
+    @staticmethod
+    def _is_search_window_expired(dep_date: str, max_dep_time: str = "2400") -> bool:
+        """Return True if the target departure date + max_dep_time has already passed in KST."""
+        try:
+            kst = timezone(timedelta(hours=9))
+            now_kst = datetime.now(kst)
+            year = int(dep_date[:4])
+            month = int(dep_date[4:6])
+            day = int(dep_date[6:8])
+            if not max_dep_time or max_dep_time == "2400":
+                cutoff = datetime(year, month, day, 23, 59, 59, tzinfo=kst)
+            else:
+                hh = min(23, int(max_dep_time[:2]))
+                mm = min(59, int(max_dep_time[2:4]))
+                cutoff = datetime(year, month, day, hh, mm, 59, tzinfo=kst)
+            return now_kst > cutoff
+        except (ValueError, TypeError, IndexError):
+            return False
+
+    def _maybe_take_micro_break(self, attempts: int) -> bool:
+        """Take a periodic human-like pause to avoid cumulative IP rate triggers."""
+        every = getattr(settings, 'MICRO_BREAK_EVERY_ATTEMPTS', 0)
+        if every <= 0 or attempts <= 0 or attempts % every != 0:
+            return False
+        pause_sec = random.uniform(
+            settings.MICRO_BREAK_MIN_SECONDS,
+            settings.MICRO_BREAK_MAX_SECONDS,
+        )
+        logger.info(
+            f"☕ [안티차단 휴식] 누적 {attempts}회 탐색 완료 — IP 누적 제한 방지를 위해 "
+            f"{pause_sec:.0f}초간 숨 고르기 후 재개합니다."
+        )
+        time.sleep(pause_sec)
+        return True
+
     def set_search_interval(self, interval: float) -> None:
         """Dynamically set search interval (e.g. by AI agent)."""
         self._current_search_interval = float(interval)
@@ -161,6 +212,11 @@ class TrainService:
         except RequestException as error:
             logger.warning(f"Korail remote logout failed: {error}")
         finally:
+            if korail_instance is not None and hasattr(korail_instance, 'close'):
+                try:
+                    korail_instance.close()
+                except Exception:
+                    pass
             self._logged_in = False
             self._korail_instance = None
             self._username = None
@@ -235,8 +291,14 @@ class TrainService:
             return False
 
         logger.debug("🔄 Attempting login/re-login...")
+        old_instance = self._korail_instance
         try:
             self._korail_instance = self._create_korail_instance(self._username, self._password)
+            if old_instance is not None and hasattr(old_instance, 'close'):
+                try:
+                    old_instance.close()
+                except Exception:
+                    pass
             logged_in = self._korail_instance.login()
             if logged_in:
                 self._logged_in = True
@@ -305,6 +367,12 @@ class TrainService:
         Raises:
             ValueError: If not logged in
         """
+        # After a WAF cooldown, rotate to a fresh session + synthetic device_id before probing
+        if self._waf_needs_fresh_session and self._username and self._password:
+            logger.info("🔄 [WAF 복구 프로브] 새 세션/기기 ID로 재로그인 후 탐색을 재시도합니다...")
+            self._waf_needs_fresh_session = False
+            self._relogin()
+
         if not self._logged_in or not self._korail_instance:
             if self._in_maintenance:
                 logger.info("🔍 [점검 대기 모드] 코레일 점검 종료 여부 확인을 위해 로그인 프로브를 전송합니다...")
@@ -491,8 +559,10 @@ class TrainService:
             if self._is_waf_block_error(e, err_str):
                 self._waf_block_count += 1
                 self._last_waf_error = f"{err_type}: {first_line}"[:1000]
-                self._current_search_interval = float(settings.WAF_COOLDOWN_SECONDS)
-                cooldown_sec = settings.WAF_COOLDOWN_SECONDS
+                cooldown_sec = self.get_waf_cooldown_seconds(self._waf_block_count)
+                self._last_waf_cooldown_seconds = int(cooldown_sec)
+                self._current_search_interval = float(cooldown_sec)
+                self._waf_needs_fresh_session = True
                 if self.is_waf_max_exceeded():
                     logger.error(
                         f"🛑 [WAF 차단 지속] 누적 {self._waf_block_count}회 감지로 "
@@ -502,7 +572,7 @@ class TrainService:
                 else:
                     logger.warning(
                         f"🚨 [WAF 차단 감지] 코레일 방화벽(DynaPath/403) 제한 감지! "
-                        f"(누적 {self._waf_block_count}회) {cooldown_sec}초({cooldown_sec // 60}분) 동안 "
+                        f"(누적 {self._waf_block_count}회) {int(cooldown_sec)}초({int(cooldown_sec) // 60}분) 동안 "
                         f"탐색을 일시 중단합니다. (원인: {first_line})"
                     )
                 if self.waf_block_listener:
@@ -576,6 +646,12 @@ class TrainService:
             Reservation object if successful, None otherwise
             Returns "DUPLICATE" string if duplicate reservation detected
         """
+        # After a WAF cooldown, rotate to a fresh session + synthetic device_id before probing
+        if self._waf_needs_fresh_session and self._username and self._password:
+            logger.info("🔄 [WAF 복구 프로브] 새 세션/기기 ID로 재로그인 후 탐색을 재시도합니다...")
+            self._waf_needs_fresh_session = False
+            self._relogin()
+
         if not self._logged_in or not self._korail_instance:
             raise ValueError("Must login before reserving")
 
@@ -698,6 +774,13 @@ class TrainService:
         logger.info(f"🔄 Starting consecutive seat search loop (passengers={passenger_count})")
 
         while True:
+            if self._is_search_window_expired(dep_date, max_dep_time):
+                logger.info(
+                    f"⏰ Target departure window ({dep_date} ~ {max_dep_time} KST) has passed. Stopping search."
+                )
+                self._expired_departure = True
+                return None
+
             attempts += 1
             now = time.time()
             if now - last_heartbeat_time >= 60.0:
@@ -731,7 +814,8 @@ class TrainService:
                 if self.is_waf_max_exceeded():
                     logger.warning("🛑 Stopping consecutive reservation loop due to persistent WAF block")
                     return None
-                time.sleep(self.get_sleep_interval())
+                if not self._maybe_take_micro_break(attempts):
+                    time.sleep(self.get_sleep_interval())
                 continue
 
             # Try to reserve each train found (trains found = rare, always log)
@@ -782,6 +866,14 @@ class TrainService:
         logger.info(f"Random seating: will reserve {target_count} individual tickets")
 
         while len(reservations) < target_count:
+            if self._is_search_window_expired(dep_date, max_dep_time):
+                logger.info(
+                    f"⏰ Target departure window ({dep_date} ~ {max_dep_time} KST) has passed. Stopping random search."
+                )
+                self._expired_departure = True
+                self._cancel_reservations(reservations)
+                return None
+
             attempts += 1
             now = time.time()
             if now - last_heartbeat_time >= 60.0:
@@ -815,7 +907,8 @@ class TrainService:
                     logger.warning("🛑 Stopping random reservation loop due to persistent WAF block")
                     self._cancel_reservations(reservations)
                     return None
-                time.sleep(self.get_sleep_interval())
+                if not self._maybe_take_micro_break(attempts):
+                    time.sleep(self.get_sleep_interval())
                 continue
 
             # Try to reserve each train found (trains found = rare, always log)
@@ -883,11 +976,13 @@ class TrainService:
         logger.warning(f"Cancelling {len(reservations)} partial reservations...")
         for reservation in reservations:
             try:
-                # Note: korail2 API has a cancel method but we need to check if it's available
-                logger.warning(f"Would cancel reservation: {reservation}")
-                # self._korail_instance.cancel(reservation.rsv_id)
+                if self._korail_instance is not None and hasattr(self._korail_instance, 'cancel'):
+                    self._korail_instance.cancel(reservation)
+                    logger.info(f"Cancelled partial reservation: {reservation}")
+                else:
+                    logger.warning(f"No Korail client available to cancel reservation: {reservation}")
             except Exception as e:
-                logger.error(f"Failed to cancel reservation: {e}")
+                logger.error(f"Failed to cancel reservation {reservation}: {e}")
 
     def _extract_departure_time(self, train) -> int:
         """
@@ -899,8 +994,12 @@ class TrainService:
         Returns:
             Departure time as integer (e.g., 944 for 09:44), 0 if extraction fails
         """
+        dep_time = getattr(train, 'dep_time', None)
+        if isinstance(dep_time, str) and len(dep_time) >= 4 and dep_time[:4].isdigit():
+            return int(dep_time[:4])
+
         try:
-            # str(train) format: "[KTX] 4월 8일, 용산~광주송정(09:44~12:50), ..."
+            # Fallback for mock/string trains: "[KTX] 4월 8일, 용산~광주송정(09:44~12:50), ..."
             # Use rsplit to handle station names with parentheses e.g. 울산(통도사)~서울(09:44~12:50)
             train_str = str(train)
             time_part = train_str.rsplit("(", 1)[1].split("~")[0]  # "09:44"
@@ -918,6 +1017,10 @@ class TrainService:
     @property
     def last_waf_error(self) -> str:
         return self._last_waf_error
+
+    @property
+    def last_waf_cooldown_seconds(self) -> int:
+        return self._last_waf_cooldown_seconds
 
 
 class DuplicateReservationError(Exception):

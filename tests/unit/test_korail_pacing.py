@@ -75,15 +75,28 @@ def test_normal_sleep_uses_configured_jitter(monkeypatch) -> None:
     )
 
 
-def test_second_403_logs_out_and_clears_local_session() -> None:
+def test_stepped_waf_circuit_breaker_rotates_session_and_logs_out(monkeypatch) -> None:
     korail = BlockedKorail()
     service = logged_in_service(korail)
+    relogin_mock = Mock(return_value=True)
+    monkeypatch.setattr(service, "_relogin", relogin_mock)
 
+    # 1st WAF block -> 15 min cooldown (900s), session stays logged in
     assert search(service) == []
-    assert service.get_sleep_interval() == settings.WAF_COOLDOWN_SECONDS
+    assert service.get_sleep_interval() == settings.WAF_COOLDOWN_SCHEDULE[0]
+    assert service.is_waf_max_exceeded() is False
     assert service.is_logged_in is True
 
+    # 2nd WAF block -> rotates session via _relogin() before probe, escalates to 30 min (1800s)
     assert search(service) == []
+    assert relogin_mock.call_count == 1
+    assert service.get_sleep_interval() == settings.WAF_COOLDOWN_SCHEDULE[1]
+    assert service.is_waf_max_exceeded() is False
+    assert service.is_logged_in is True
+
+    # 3rd WAF block (WAF_MAX_CONSECUTIVE_BLOCKS=3) -> logs out and clears local session
+    assert search(service) == []
+    assert relogin_mock.call_count == 2
     assert korail.logout_calls == 1
     assert service.is_waf_max_exceeded() is True
     assert service.is_logged_in is False
@@ -191,5 +204,56 @@ def test_new_korail_waf_version_rate_limit_and_maintenance_codes() -> None:
 
     # Korail emergency maintenance code
     assert service._is_maintenance_error(RuntimeError("비상 점검 (SEMGTK)"), "비상 점검 (SEMGTK)") is True
+
+
+def test_micro_break_pauses_at_configured_attempt_interval(monkeypatch) -> None:
+    service = KorailService()
+    sleep_mock = Mock()
+    monkeypatch.setattr("services.korail_service.time.sleep", sleep_mock)
+    monkeypatch.setattr("services.korail_service.random.uniform", lambda _a, _b: 75.0)
+
+    assert service._maybe_take_micro_break(199) is False
+    sleep_mock.assert_not_called()
+
+    assert service._maybe_take_micro_break(settings.MICRO_BREAK_EVERY_ATTEMPTS) is True
+    sleep_mock.assert_called_once_with(75.0)
+
+
+def test_cancel_reservations_invokes_korail_cancel() -> None:
+    korail = Mock()
+    service = logged_in_service(korail)
+    rsv1, rsv2 = Mock(rsv_id="R1"), Mock(rsv_id="R2")
+
+    service._cancel_reservations([rsv1, rsv2])
+
+    assert korail.cancel.call_count == 2
+    korail.cancel.assert_any_call(rsv1)
+    korail.cancel.assert_any_call(rsv2)
+
+
+def test_extract_departure_time_prefers_dep_time_attribute() -> None:
+    service = KorailService()
+    train = Mock(dep_time="094400")
+    assert service._extract_departure_time(train) == 944
+
+    # Fallback to string parsing when dep_time is absent
+    assert service._extract_departure_time("[KTX] 12월 26일, 울산(통도사)~서울(15:50~17:57)") == 1550
+
+
+def test_past_departure_window_stops_loop_immediately() -> None:
+    korail = Mock()
+    service = logged_in_service(korail)
+
+    result = service.search_and_reserve_loop(
+        dep_date="20200101",
+        src_locate="서울",
+        dst_locate="부산",
+        dep_time="090000",
+        max_dep_time="1200",
+    )
+
+    assert result is None
+    assert service.is_departure_expired() is True
+    korail.search_train.assert_not_called()
 
 
