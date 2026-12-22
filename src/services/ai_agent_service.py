@@ -327,8 +327,8 @@ class AIAgentService:
                         {"role": "user", "content": f"{context_prompt}사용자 입력 문장:\n\"{user_text}\""}
                     ],
                     temperature=0.1,
-                    max_tokens=800,
-                    timeout=15.0,
+                    max_tokens=2048,
+                    timeout=35.0,
                 )
                 content = response.choices[0].message.content or ""
                 extracted = json.loads(self._clean_json_content(content))

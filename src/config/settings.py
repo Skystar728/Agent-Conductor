@@ -60,7 +60,7 @@ class Settings:
         os.environ.get('LLM_MODEL') or
         os.environ.get('OMNIROUTE_MODEL') or
         os.environ.get('NVIDIA_MODEL') or
-        ('cl/google/gemma-4-31b-it:free' if AI_GATEWAY == 'omniroute' else 'gpt-4o-mini')
+        ('gemini/gemma-4-31b-it' if AI_GATEWAY == 'omniroute' else 'gpt-4o-mini')
     )
 
     # Aliases for backwards compatibility
