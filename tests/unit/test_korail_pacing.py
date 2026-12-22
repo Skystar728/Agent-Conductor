@@ -170,3 +170,26 @@ def test_maintenance_error_enters_standby_and_recovers(monkeypatch) -> None:
     assert service.is_in_maintenance() is False
     assert service.get_sleep_interval() == 4.25
 
+
+def test_new_korail_waf_version_rate_limit_and_maintenance_codes() -> None:
+    service = KorailService()
+
+    # DynaPath / version gate codes should trigger WAF block detection
+    for msg in [
+        "최신 버전으로 업데이트해 주세요 (-8204)",
+        "네트워크 정책 차단 (-8202)",
+        "클라이언트 검증 실패 (-8004)",
+        "토큰 형식 오류 (-4001)",
+        "macro_err1",
+        "최신버전으로 업데이트하신 후 이용하여 주십시오. (SUPDATE)",
+    ]:
+        assert service._is_waf_block_error(RuntimeError(msg), msg) is True
+
+    # Korail rate limit codes
+    for msg in ["요청 제한 (BT019)", "요청 제한 (BT023)"]:
+        assert service._is_rate_limit_error(RuntimeError(msg), msg) is True
+
+    # Korail emergency maintenance code
+    assert service._is_maintenance_error(RuntimeError("비상 점검 (SEMGTK)"), "비상 점검 (SEMGTK)") is True
+
+

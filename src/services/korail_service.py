@@ -65,10 +65,19 @@ class TrainService:
         # 1. KeyError 'strResult' occurs when server returns WAF 403 or non-standard JSON without strResult
         if err_type == 'KeyError' and 'strResult' in err_str:
             return True
-        # 2. Known WAF text or codes in error message
+        # 2. Known WAF / DynaPath / app-version gate text or codes in error message
         waf_keywords = [
             "code: -2000",
             "-2000",
+            "-8204",
+            "-8202",
+            "-8004",
+            "-4001",
+            "macro_err",
+            "SUPDATE",
+            "최신 버전으로 업데이트",
+            "최신버전으로 업데이트",
+            "dynaPathResultCode",
             "매크로",
             "안정적인 환경",
             "미허가 도구",
@@ -93,6 +102,8 @@ class TrainService:
         rate_limit_keywords = [
             "429",
             "Too Many Requests",
+            "BT019",
+            "BT023",
             "잠시 후 다시 시도",
             "잠시 뒤 다시 시도",
             "잠시 후 이용",
@@ -105,14 +116,15 @@ class TrainService:
 
     def _is_maintenance_error(self, e: Exception, err_str: str) -> bool:
         """Check if an error indicates Korail scheduled server maintenance."""
-        # 1. Check exception attribute if available (e.g. h_msg_cd == 'S000')
+        # 1. Check exception attribute if available (e.g. h_msg_cd == 'S000' or 'SEMGTK')
         msg_code = getattr(e, 'msg_code', None) or getattr(e, 'h_msg_cd', None)
-        if msg_code == 'S000':
+        if msg_code in ('S000', 'SEMGTK'):
             return True
 
         # 2. Keywords indicating scheduled maintenance
         maintenance_keywords = [
             "S000",
+            "SEMGTK",
             "일시중지",
             "일시 중지",
             "서비스를 일시",
