@@ -204,6 +204,7 @@ class KorailClient(BaseKorail):
     _app_version = "7.0.10"
     _sid_key = b"2485dd54d9deaa36"
     _key = "korail1234567890"
+    REQUEST_TIMEOUT = 15.0
 
     def __init__(
         self,
@@ -231,6 +232,22 @@ class KorailClient(BaseKorail):
 
         if auto_login:
             self.login(korail_id, korail_pw)
+
+    def close(self) -> None:
+        """Close underlying HTTP session to release sockets and file descriptors."""
+        session = getattr(self, "_session", None)
+        if session is not None:
+            try:
+                session.close()
+            except Exception as err:
+                logger.debug(f"Failed to close Korail HTTP session: {err}")
+
+    def logout(self) -> None:
+        """Logout from Korail server with explicit timeout and clean session state."""
+        try:
+            self._session.get(KORAIL_LOGOUT, timeout=self.REQUEST_TIMEOUT)
+        finally:
+            self.logined = False
 
     def _generate_sid(self, ts: int) -> str:
         plaintext = f"{self._device}{ts}".encode("utf-8")
@@ -279,7 +296,7 @@ class KorailClient(BaseKorail):
 
     def _enc_password(self, password: str) -> Optional[str]:
         """Fetch 1-time password encryption key and encrypt with AES-CBC + double Base64."""
-        r = self._session.post(KORAIL_CODE, data={"code": "app.login.cphd"})
+        r = self._session.post(KORAIL_CODE, data={"code": "app.login.cphd"}, timeout=self.REQUEST_TIMEOUT)
         j = self._parse_response_json(r)
         if j.get("strResult") == "SUCC" and j.get("app.login.cphd"):
             self._idx = str(j["app.login.cphd"]["idx"])
@@ -333,7 +350,7 @@ class KorailClient(BaseKorail):
             "idx": self._idx,
         }
 
-        r = self._session.post(KORAIL_LOGIN, data=data, headers=headers)
+        r = self._session.post(KORAIL_LOGIN, data=data, headers=headers, timeout=self.REQUEST_TIMEOUT)
         try:
             j = json.loads(r.text)
         except (ValueError, TypeError):
@@ -413,7 +430,7 @@ class KorailClient(BaseKorail):
             "mbCrdNo": self.membership_number or "",
         }
 
-        r = self._session.post(url, data=data, headers=headers)
+        r = self._session.post(url, data=data, headers=headers, timeout=self.REQUEST_TIMEOUT)
         j = self._parse_response_json(r)
 
         if self._result_check(j):
@@ -525,7 +542,7 @@ class KorailClient(BaseKorail):
         for idx, psg in enumerate(passengers, 1):
             data.update(psg.get_dict(idx))
 
-        r = self._session.post(url, data=data, headers=headers)
+        r = self._session.post(url, data=data, headers=headers, timeout=self.REQUEST_TIMEOUT)
         j = self._parse_response_json(r)
         if self._result_check(j):
             rsv_id = j.get("h_pnr_no")
@@ -534,6 +551,22 @@ class KorailClient(BaseKorail):
                 if len(rsvlist) == 1:
                     return rsvlist[0]
             return None
+
+    def cancel(self, rsv: Reservation) -> bool:
+        """Cancel an unpaid reservation using Korail+ 7.0.10 POST form body."""
+        data = {
+            "Device": self._device,
+            "Version": self._version,
+            "AppVersion": self._app_version,
+            "Key": self._key,
+            "txtPnrNo": rsv.rsv_id,
+            "txtJrnySqno": getattr(rsv, "journey_no", "001") or "001",
+            "txtJrnyCnt": getattr(rsv, "journey_cnt", "01") or "01",
+            "hidRsvChgNo": getattr(rsv, "rsv_chg_no", "00000") or "00000",
+        }
+        r = self._session.post(KORAIL_CANCEL, data=data, timeout=self.REQUEST_TIMEOUT)
+        j = self._parse_response_json(r)
+        return bool(self._result_check(j))
 
 
 # Backward-compatible alias for callers importing KorailClient708

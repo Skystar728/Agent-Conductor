@@ -161,3 +161,29 @@ class TestKorailClientProtocol:
 
         assert getattr(exc_info.value, "status_code", None) == 403
         assert "-2000" in str(exc_info.value)
+
+    def test_cancel_posts_form_body_with_timeout_and_app_version(self):
+        client = KorailClient("user@example.com", "pw", auto_login=False)
+        rsv = MagicMock()
+        rsv.rsv_id = "320261203502109"
+        rsv.journey_no = "001"
+        rsv.journey_cnt = "01"
+        rsv.rsv_chg_no = "00000"
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.text = json.dumps({"strResult": "SUCC", "h_msg_cd": "IRZ000001", "h_msg_txt": "OK"})
+
+        with patch.object(client._session, "post", return_value=mock_resp) as mock_post:
+            assert client.cancel(rsv) is True
+            mock_post.assert_called_once()
+            _, kwargs = mock_post.call_args
+            assert kwargs["data"]["txtPnrNo"] == "320261203502109"
+            assert kwargs["data"]["AppVersion"] == "7.0.10"
+            assert kwargs["timeout"] == KorailClient.REQUEST_TIMEOUT
+
+    def test_close_releases_http_session(self):
+        client = KorailClient("user@example.com", "pw", auto_login=False)
+        with patch.object(client._session, "close") as mock_close:
+            client.close()
+            mock_close.assert_called_once()
