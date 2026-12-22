@@ -11,7 +11,8 @@ from storage.redis import RedisStorage
 from services import (
     TelegramService,
     ReservationService,
-    PaymentReminderService
+    PaymentReminderService,
+    AIAgentService,
 )
 from api import TelegramWebhook, PaymentCheckAPI
 from utils.logger import get_logger, LoggerFactory
@@ -56,6 +57,7 @@ except Exception as e:
 reservation_service = ReservationService(storage, telegram_service)
 reservation_service.cleanup_stale_reservations()
 payment_reminder_service = PaymentReminderService(storage, telegram_service, reservation_service)
+ai_agent_service = AIAgentService(storage)
 
 # Configure API resources with dependency injection
 api.add_resource(
@@ -65,7 +67,8 @@ api.add_resource(
         'storage': storage,
         'telegram_service': telegram_service,
         'reservation_service': reservation_service,
-        'payment_reminder_service': payment_reminder_service
+        'payment_reminder_service': payment_reminder_service,
+        'ai_agent_service': ai_agent_service,
     }
 )
 

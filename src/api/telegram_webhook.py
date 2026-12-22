@@ -24,6 +24,7 @@ class TelegramWebhook(Resource):
         telegram_service: TelegramService,
         reservation_service: ReservationService,
         payment_reminder_service: PaymentReminderService,
+        ai_agent_service=None,
         **kwargs
     ):
         """
@@ -51,7 +52,8 @@ class TelegramWebhook(Resource):
             storage, telegram_service, reservation_service, payment_reminder_service
         )
         self.conversation_handler = ConversationHandler(
-            storage, telegram_service, reservation_service
+            storage, telegram_service, reservation_service,
+            ai_agent_service=ai_agent_service
         )
 
     def post(self):
