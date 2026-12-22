@@ -1,47 +1,47 @@
-"""Korail 7.0.8 compatibility client and DynaPath v1.0.3 implementation.
+"""Korail+ 7.0.10 compatibility client and DynaPath v2 (SDK 2.0.1) implementation.
 
-Fixes Korail login and search failures caused by WAF blacklisting the legacy
-korail2 device ID and outdated protocol parameters.
+Replaces the deprecated DynaPath v1 (bEeEP...) engine rejected by Korail with
+-8204 since 2026-10-21, and uses the context-aware v2 declaration envelope
+(201 prefix, SHA-256 counter keystream XOR, 3-byte MAC, custom base62) with a
+non-blacklisted op_id to pass Korail's WAF on protected mobile endpoints.
 """
 
 import base64
 import hashlib
 import hmac
 import json
-import random
-import re
-import string
+import secrets
 import struct
 import time
-from secrets import token_bytes
-from typing import Optional, List, Tuple
-from functools import reduce
 from datetime import datetime, timedelta
+from functools import reduce
+from secrets import token_bytes
+from typing import List, Optional, Tuple
 
 import requests
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 
 from korail2 import (
-    Korail as BaseKorail,
-    TrainType,
-    ReserveOption,
-    Passenger,
     AdultPassenger,
     ChildPassenger,
-    ToddlerPassenger,
+    Korail as BaseKorail,
+    KorailError,
+    NeedToLoginError,
+    NoResultsError,
+    Passenger,
+    ReserveOption,
     SeniorPassenger,
     SoldOutError,
-    NoResultsError,
-    NeedToLoginError,
-    KorailError,
+    ToddlerPassenger,
+    TrainType,
 )
-from korail2.korail2 import Train, Reservation
+from korail2.korail2 import Reservation, Train
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-# Constants for Korail 7.0.8
+# Constants for Korail+ 7.0.10
 API_HOST = "smart.letskorail.com"
 KORAIL_MOBILE = f"https://{API_HOST}:443/classes/com.korail.mobile"
 KORAIL_LOGIN = f"{KORAIL_MOBILE}.login.Login"
@@ -63,7 +63,7 @@ DYNAPATH_PATHS = (
     "/classes/com.korail.mobile.login.Login",
 )
 
-# Certificate DER from Korail 7.0.8 APK for synthetic Android ID generation
+# Public signing certificate DER from Korail APK for synthetic Android ID generation
 _SIGNING_CERTIFICATE = bytes.fromhex(
     "3082019b30820104a00302010202044cfa0d54300d06092a864886f70d01010505003011310f300d060355040313066b6f7261696c"
     "3020170d3130313230343039343334385a180f33303130303430363039343334385a3011310f300d060355040313066b6f7261696c"
@@ -77,138 +77,152 @@ _SIGNING_CERTIFICATE = bytes.fromhex(
 
 
 def generate_synthetic_android_id() -> str:
-    """Generate a realistic 16-hex Android ID based on HMAC-SHA256 of the Korail 7.0.8 cert."""
+    """Generate a realistic 16-hex Android ID based on HMAC-SHA256 of the Korail signing cert."""
     user_key = token_bytes(32)
     message = struct.pack(">I", len(_SIGNING_CERTIFICATE)) + _SIGNING_CERTIFICATE
     return hmac.new(user_key, message, hashlib.sha256).hexdigest()[:16]
 
 
-class DynaPathV103Engine:
-    """DynaPath v1.0.3 token generator matching Korail+ 7.0.8 behavior."""
-    TABLE = "3FE9jgRD4KdCyuawklqGJYmvfMn15P7US8XbxeLQtWT6OicBAopINs2Vh0HZrz"
-    SDK_VERSION = "v1.0.3"
-    OS_VERSION = "14"
+class DynaPathV2Engine:
+    """DynaPath v2 (SDK 2.0.1) declaration token generator for Korail+ 7.0.10+.
+
+    Wire format:
+      plaintext = "!v=2&es=<op_id>&ts=<ms>&st=Android&sv=2.0.1&ai=korailplus&..."
+      keystream = SHA256(SECRET || LE32(nonce) || BE32(block_idx))
+      ciphertext = plaintext XOR keystream
+      mac3 = SHA256(SECRET || LE32(nonce) || ciphertext)[:3]
+      token = "201" + custom_base62(LE32(nonce) || mac3 || ciphertext)
+    """
+
+    TOKEN_PREFIX = "201"
+    SDK_VERSION = "2.0.1"
+    APP_ID = "korailplus"
     OS_TYPE = "Android"
+    OS_VERSION = "14"
+    SDK_INT = 34
     DEVICE_MODEL = "SM-S928N"
-    APP_ID = "com.korail.talk"
-    AS_VALUE = "%5B38ff229cb34c7dda8e28220a2d750cce%5D"
+    MANUFACTURER = "samsung"
+    BOARD = ""
+    STRONGBOX = 0
+    DEFAULT_KL = "990094375841594426"
 
-    def __init__(self):
-        self.app_start_ts = int(time.time() * 1000)
-        self.last_ts = self.app_start_ts
+    # Build-embedded public protocol constant of DynaPath mobile SDK 2.0.1
+    _SECRET = b"9a330fd663b62c5f888a7ce76ac7202d93f646b4e0bd605cd4183278ca4ca888"
+    _ALPHABET = "TeFOuQBxj1qRUHwKkymSY8l3psvCzAL5tofNcihg9WDG072EZ4bVad6rJnPXIM"
+    _WORD_WIDTHS = (0, 2, 3, 5, 6)
 
-    def _encode_bytes(self, s: str) -> list:
-        out = []
-        for ch in s:
-            cp = ord(ch)
-            if cp < 128:
-                out.append(cp)
-            elif cp < 2048:
-                out.append(128 | ((cp >> 7) & 15))
-                out.append(cp & 127)
-            elif cp >= 262144:
-                out.extend([160, (cp >> 14) & 127, (cp >> 7) & 127, cp & 127])
-            elif (63488 & cp) != 55296:
-                out.extend([((cp >> 14) & 15) | 144, (cp >> 7) & 127, cp & 127])
-        return out
+    # Active software declaration op_id (288904575606514493 was blacklisted with 403/-2000)
+    DEFAULT_OP_ID = 893617653734745139
+    _BLACKLISTED_OP_IDS = frozenset({288904575606514493})
 
-    def _make_key(self, key_str: str) -> int:
-        big = 0
-        for ch in key_str:
-            cp = ord(ch)
-            bit = 32768
-            for _ in range(16):
-                if bit & cp:
-                    break
-                bit >>= 1
-            big = (big * (bit << 1)) + cp
-        return big
+    @staticmethod
+    def _b64url(value: str) -> str:
+        """Encode string as unpadded URL-safe Base64."""
+        return base64.urlsafe_b64encode(value.encode("utf-8")).decode("ascii").rstrip("=")
 
-    def _encode_table(self, num: int, size: int, base: str) -> str:
-        sb = []
-        cur = num
-        for i in range(size):
-            divisor = size - i
-            rem = cur % divisor
-            j8 = 0
-            for k in range(len(base)):
-                c = base[k]
-                if c not in sb:
-                    if j8 == rem:
-                        sb.append(c)
-                        break
-                    j8 += 1
-            cur //= divisor
-        return "".join(sb)
+    @classmethod
+    def encode_declaration(cls, payload: bytes, nonce: int) -> str:
+        """Encrypt and encode a v2 declaration payload into a '201'-prefixed token."""
+        if not isinstance(payload, bytes) or not payload.startswith(b"!v=2&"):
+            raise ValueError("A v2 declaration envelope starting with '!v=2&' is required")
+        if not isinstance(nonce, int) or not (0 <= nonce < 2**32):
+            raise ValueError("Nonce must be an unsigned 32-bit integer")
 
-    def _encode_normal_be(self, data_str: str, table: str) -> str:
-        data = self._encode_bytes(data_str)
-        sb = []
-        i10 = 2
-        i8 = 161
-        i9 = 30
-        idx = 0
-        rem = len(data) % i10
-        full = len(data) - rem
-        i_arr = [0] * (i10 + 1)
-        while idx < full:
-            val = 0
-            for _ in range(i10):
-                val = (val * i8) + data[idx]
-                idx += 1
-            for i in range(i10 + 1):
-                i_arr[i] = val % i9
-                val //= i9
-            for i in range(i10, -1, -1):
-                sb.append(table[i_arr[i]])
-        if rem > 0:
-            val = 0
-            for _ in range(rem):
-                val = (val * i8) + data[idx]
-                idx += 1
-            for i in range(rem + 1):
-                i_arr[i] = val % i9
-                val //= i9
-            while rem >= 0:
-                sb.append(table[i_arr[rem]])
-                rem -= 1
-        return "".join(sb)
+        nonce_le = struct.pack("<I", nonce)
+        encrypted = bytearray()
+        for offset in range(0, len(payload), 32):
+            block_idx = struct.pack(">I", offset // 32)
+            mask = hashlib.sha256(cls._SECRET + nonce_le + block_idx).digest()
+            chunk = payload[offset : offset + 32]
+            encrypted.extend(b ^ mask[i] for i, b in enumerate(chunk))
 
-    def generate_token(self, device_id: str, ts: int, rand: str) -> str:
-        rt = ts - self.last_ts
-        self.last_ts = ts
-        plaintext = (
-            f"ai={self.APP_ID}&di={device_id}&as={self.AS_VALUE}&"
-            f"su=false&dbg=false&emu=false&hk=false&it={self.app_start_ts}&"
-            f"ts={ts}&rt={rt}&os={self.OS_VERSION}&dm={self.DEVICE_MODEL}&"
-            f"st={self.OS_TYPE}&sv={self.SDK_VERSION}"
-        )
-        dyn_key = f"{self.SDK_VERSION}+{rand}+{ts}"
-        key_enc = self._encode_normal_be(dyn_key, self.TABLE)
-        big_key = self._make_key(dyn_key)
-        custom_tbl = self._encode_table(big_key, 30, self.TABLE)
-        body_enc = self._encode_normal_be(plaintext, custom_tbl)
-        return f"bEeEP{self.TABLE[len(key_enc)]}{key_enc}{body_enc}"
+        mac3 = hashlib.sha256(cls._SECRET + nonce_le + bytes(encrypted)).digest()[:3]
+        frame = nonce_le + mac3 + bytes(encrypted)
+
+        parts = [cls.TOKEN_PREFIX]
+        alphabet = cls._ALPHABET
+        for offset in range(0, len(frame), 4):
+            word = frame[offset : offset + 4]
+            number = int.from_bytes(word, "big")
+            width = cls._WORD_WIDTHS[len(word)]
+            digits = [alphabet[0]] * width
+            for i in range(width - 1, -1, -1):
+                number, rem = divmod(number, 62)
+                digits[i] = alphabet[rem]
+            parts.append("".join(digits))
+        return "".join(parts)
+
+    def _build_envelope(self, device_id: str, ts: int, url: str, op_id: int) -> bytes:
+        """Build context-aware declaration plaintext envelope."""
+        facts = [
+            "!v=2",
+            f"es={op_id}",
+            f"ts={ts}",
+            f"st={self.OS_TYPE}",
+            f"sv={self.SDK_VERSION}",
+            f"ai={self.APP_ID}",
+            f"os={self._b64url(self.OS_VERSION)}",
+            f"dm={self._b64url(self.DEVICE_MODEL)}",
+            f"iid={self._b64url(device_id)}",
+        ]
+        if "login.Login" in url:
+            facts.extend(
+                (
+                    f"mf={self._b64url(self.MANUFACTURER)}",
+                    f"bd={self._b64url(self.BOARD)}",
+                    f"sl={self.SDK_INT}",
+                    f"sb={self.STRONGBOX}",
+                    f"kl={self.DEFAULT_KL}",
+                )
+            )
+        return "&".join(facts).encode("ascii")
+
+    def generate_token(
+        self,
+        device_id: str,
+        url: str = "",
+        ts: Optional[int] = None,
+        nonce: Optional[int] = None,
+        op_id: Optional[int] = None,
+    ) -> str:
+        """Generate a fresh x-dynapath-m-token header value."""
+        effective_op_id = self.DEFAULT_OP_ID if op_id is None else op_id
+        if effective_op_id in self._BLACKLISTED_OP_IDS:
+            raise ValueError(f"op_id {effective_op_id} is blacklisted by Korail WAF")
+
+        effective_ts = int(time.time() * 1000) if ts is None else ts
+        effective_nonce = secrets.randbits(32) if nonce is None else nonce
+        payload = self._build_envelope(device_id, effective_ts, url, effective_op_id)
+        return self.encode_declaration(payload, effective_nonce)
 
 
-class KorailClient708(BaseKorail):
-    """Subclass of korail2.Korail implementing the Korail 7.0.8 API and DynaPath v1.0.3."""
+class KorailClient(BaseKorail):
+    """Subclass of korail2.Korail implementing Korail+ 7.0.10 API and DynaPath v2."""
+
     _device = "AD"
     _version = "250722001"
-    _app_version = "7.0.8"
+    _app_version = "7.0.10"
     _sid_key = b"2485dd54d9deaa36"
     _key = "korail1234567890"
 
-    def __init__(self, korail_id: str, korail_pw: str, auto_login: bool = True, want_feedback: bool = False):
+    def __init__(
+        self,
+        korail_id: str,
+        korail_pw: str,
+        auto_login: bool = True,
+        want_feedback: bool = False,
+    ):
         self._session = requests.session()
-        self._session.headers.update({
-            "User-Agent": "korailtalk",
-            "Accept-Encoding": "gzip",
-            "Connection": "Keep-Alive",
-            "Content-Type": "application/x-www-form-urlencoded",
-        })
+        self._session.headers.update(
+            {
+                "User-Agent": "korailtalk",
+                "Accept-Encoding": "gzip",
+                "Connection": "Keep-Alive",
+                "Content-Type": "application/x-www-form-urlencoded",
+            }
+        )
         self._device_id = generate_synthetic_android_id()
-        self._engine = DynaPathV103Engine()
+        self._engine = DynaPathV2Engine()
         self.korail_id = korail_id
         self.korail_pw = korail_pw
         self.want_feedback = want_feedback
@@ -231,17 +245,42 @@ class KorailClient708(BaseKorail):
         sid = None
         if any(path in url for path in DYNAPATH_PATHS):
             ts = int(time.time() * 1000)
-            rand = "".join(random.choices(string.ascii_letters + string.digits, k=4))
-            token = self._engine.generate_token(self._device_id, ts, rand)
+            token = self._engine.generate_token(self._device_id, url=url, ts=ts)
             headers["x-dynapath-m-token"] = token
             if include_sid:
                 sid = self._generate_sid(ts)
         return headers, sid
 
+    @staticmethod
+    def _parse_response_json(response: requests.Response) -> dict:
+        """Parse JSON response and surface HTTP/WAF errors cleanly with status_code."""
+        try:
+            payload = json.loads(response.text)
+        except (ValueError, TypeError) as exc:
+            err = KorailError(
+                f"Invalid JSON response (HTTP {response.status_code}): {response.text[:200]}",
+                f"HTTP_{response.status_code}",
+            )
+            err.status_code = response.status_code
+            raise err from exc
+
+        if response.status_code >= 400 or (
+            isinstance(payload, dict)
+            and "strResult" not in payload
+            and ("code" in payload or "dynaPathResultCode" in payload)
+        ):
+            code = payload.get("dynaPathResultCode") or payload.get("code") or f"HTTP_{response.status_code}"
+            msg = payload.get("message") or payload.get("h_msg_txt") or f"HTTP {response.status_code} error"
+            err = KorailError(f"{msg} (code: {code})", str(code))
+            err.status_code = response.status_code
+            raise err
+
+        return payload
+
     def _enc_password(self, password: str) -> Optional[str]:
         """Fetch 1-time password encryption key and encrypt with AES-CBC + double Base64."""
         r = self._session.post(KORAIL_CODE, data={"code": "app.login.cphd"})
-        j = json.loads(r.text)
+        j = self._parse_response_json(r)
         if j.get("strResult") == "SUCC" and j.get("app.login.cphd"):
             self._idx = str(j["app.login.cphd"]["idx"])
             key = j["app.login.cphd"]["key"]
@@ -256,7 +295,7 @@ class KorailClient708(BaseKorail):
         return None
 
     def login(self, korail_id: Optional[str] = None, korail_pw: Optional[str] = None) -> bool:
-        """Login with 7.0.8 payload specs."""
+        """Login with Korail+ 7.0.10 payload specs."""
         if korail_id is not None:
             self.korail_id = korail_id
         if korail_pw is not None:
@@ -295,7 +334,12 @@ class KorailClient708(BaseKorail):
         }
 
         r = self._session.post(KORAIL_LOGIN, data=data, headers=headers)
-        j = json.loads(r.text)
+        try:
+            j = json.loads(r.text)
+        except (ValueError, TypeError):
+            self.logined = False
+            logger.warning(f"Korail login failed with non-JSON response (HTTP {r.status_code}): {r.text[:200]}")
+            return False
 
         if j.get("strResult") == "SUCC" and j.get("strMbCrdNo"):
             self._key = j.get("Key", self._key)
@@ -304,12 +348,12 @@ class KorailClient708(BaseKorail):
             self.email = j.get("strEmailAdr")
             self.logined = True
             return True
-        else:
-            self.logined = False
-            msg_txt = j.get("h_msg_txt", "")
-            msg_cd = j.get("h_msg_cd", "")
-            logger.warning(f"Korail login rejected: [{msg_cd}] {msg_txt}")
-            return False
+
+        self.logined = False
+        msg_cd = j.get("h_msg_cd") or j.get("dynaPathResultCode") or j.get("code") or f"HTTP_{r.status_code}"
+        msg_txt = j.get("h_msg_txt") or j.get("message") or ""
+        logger.warning(f"Korail login rejected (HTTP {r.status_code}): [{msg_cd}] {msg_txt}")
+        return False
 
     def search_train(
         self,
@@ -322,7 +366,7 @@ class KorailClient708(BaseKorail):
         include_no_seats: bool = False,
         include_waiting_list: bool = False,
     ) -> List[Train]:
-        """Search trains with 7.0.8 parameter specifications."""
+        """Search trains with Korail+ 7.0.10 POST form body and DynaPath v2 token."""
         kst_now = datetime.utcnow() + timedelta(hours=9)
         if date is None:
             date = kst_now.strftime("%Y%m%d")
@@ -344,6 +388,7 @@ class KorailClient708(BaseKorail):
         data = {
             "Device": self._device,
             "Version": self._version,
+            "AppVersion": self._app_version,
             "Sid": "",
             "txtMenuId": "11",
             "radJobId": "1",
@@ -368,8 +413,8 @@ class KorailClient708(BaseKorail):
             "mbCrdNo": self.membership_number or "",
         }
 
-        r = self._session.post(url, params=data, headers=headers)
-        j = json.loads(r.text)
+        r = self._session.post(url, data=data, headers=headers)
+        j = self._parse_response_json(r)
 
         if self._result_check(j):
             train_infos = j.get("trn_infos", {}).get("trn_info", [])
@@ -394,7 +439,7 @@ class KorailClient708(BaseKorail):
         option: ReserveOption = ReserveOption.GENERAL_FIRST,
         try_waiting: bool = False,
     ) -> Optional[Reservation]:
-        """Reserve train ticket with 7.0.8 compatibility."""
+        """Reserve train ticket with Korail+ 7.0.10 POST form body and DynaPath v2 token."""
         reserving_seat = True
         seat_type = None
         try:
@@ -437,6 +482,7 @@ class KorailClient708(BaseKorail):
         data = {
             "Device": self._device,
             "Version": self._version,
+            "AppVersion": self._app_version,
             "Key": self._key,
             "txtGdNo": "",
             "txtJobId": "1101" if reserving_seat else "1102",
@@ -479,8 +525,8 @@ class KorailClient708(BaseKorail):
         for idx, psg in enumerate(passengers, 1):
             data.update(psg.get_dict(idx))
 
-        r = self._session.get(url, params=data, headers=headers)
-        j = json.loads(r.text)
+        r = self._session.post(url, data=data, headers=headers)
+        j = self._parse_response_json(r)
         if self._result_check(j):
             rsv_id = j.get("h_pnr_no")
             if rsv_id:
@@ -488,3 +534,7 @@ class KorailClient708(BaseKorail):
                 if len(rsvlist) == 1:
                     return rsvlist[0]
             return None
+
+
+# Backward-compatible alias for callers importing KorailClient708
+KorailClient708 = KorailClient
