@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+from models.deadlines import seconds_left
 from typing import Optional, List
 
 
@@ -100,6 +101,31 @@ class PaymentStatus:
     completed: bool = False
     reservation_time: Optional[datetime] = None
     reminder_active: bool = False
+    reservation_id: Optional[str] = None
+    verification: str = "UNKNOWN"
+    deadline: Optional[datetime] = None
+
+    @property
+    def issuance(self):
+        if self.verification == "PAID":
+            return "ISSUED"
+        if self.completed:
+            return "CHECK_REQUIRED"
+        return "UNKNOWN"
+
+    @property
+    def state(self):
+        if self.verification == "PAID":
+            return "ISSUED"
+        if self.completed:
+            return "USER_CONFIRMED"
+        if self.verification == "UNPAID":
+            return "UNPAID"
+        if self.deadline and not seconds_left(self.deadline):
+            return "DEADLINE_PASSED" if self.reminder_active else "CHECK_REQUIRED"
+        if not self.deadline:
+            return "CHECK_REQUIRED" if self.reminder_active else "REMINDER_STOPPED"
+        return "PAYMENT_PENDING" if self.reminder_active else "REMINDER_STOPPED"
 
     def __post_init__(self):
         if self.reservation_time is None:
@@ -118,6 +144,7 @@ class ReservationPaymentStatus(Enum):
     """Payment status for individual reservations."""
     PENDING = "pending"      # Reservation made, awaiting payment
     PAID = "paid"           # Payment completed by user
+    CHECK_REQUIRED = "check_required"
     EXPIRED = "expired"     # Reservation expired due to timeout
     CANCELLED = "cancelled" # Manually cancelled by user
 
@@ -128,7 +155,7 @@ class SingleReservationInfo:
     reservation_id: str              # Unique ID from korail2
     reservation_obj: any             # Original reservation object from korail2
     reserved_at: datetime            # When reservation was created
-    expires_at: datetime             # When reservation will expire
+    expires_at: Optional[datetime]             # When reservation will expire
     status: ReservationPaymentStatus # Current payment status
     seat_number: int                 # Seat number in the group (1, 2, 3...)
     train_info: str                  # Human-readable train info for display
@@ -138,11 +165,7 @@ class SingleReservationInfo:
         if self.status != ReservationPaymentStatus.PENDING:
             return 0
 
-        now = datetime.now()
-        if now >= self.expires_at:
-            return 0
-
-        return int((self.expires_at - now).total_seconds())
+        return seconds_left(self.expires_at)
 
     def get_remaining_minutes_display(self) -> str:
         """Get human-readable remaining time (e.g., '8분 30초')."""
@@ -156,7 +179,10 @@ class SingleReservationInfo:
 
     def is_expired(self) -> bool:
         """Check if reservation has expired."""
-        return datetime.now() >= self.expires_at
+        return self.status == ReservationPaymentStatus.EXPIRED or (
+            self.status == ReservationPaymentStatus.PENDING and self.expires_at is not None
+            and not seconds_left(self.expires_at)
+        )
 
 
 @dataclass
@@ -172,7 +198,7 @@ class MultiReservationStatus:
     def get_pending_count(self) -> int:
         """Count how many reservations are still pending payment."""
         return sum(1 for r in self.reservations
-                  if r.status == ReservationPaymentStatus.PENDING and not r.is_expired())
+                  if r.status == ReservationPaymentStatus.PENDING and r.expires_at and not r.is_expired())
 
     def get_paid_count(self) -> int:
         """Count how many reservations have been paid."""
@@ -196,7 +222,7 @@ class MultiReservationStatus:
     def get_most_urgent_reservation(self) -> Optional[SingleReservationInfo]:
         """Get the reservation with least time remaining (most urgent)."""
         pending = [r for r in self.reservations
-                  if r.status == ReservationPaymentStatus.PENDING and not r.is_expired()]
+                  if r.status == ReservationPaymentStatus.PENDING and r.expires_at and not r.is_expired()]
 
         if not pending:
             return None
@@ -213,7 +239,7 @@ class MultiReservationStatus:
     def mark_reservation_paid(self, seat_number: int) -> bool:
         """Mark a specific reservation as paid."""
         for reservation in self.reservations:
-            if reservation.seat_number == seat_number:
+            if reservation.seat_number == seat_number and not reservation.is_expired():
                 reservation.status = ReservationPaymentStatus.PAID
                 return True
         return False

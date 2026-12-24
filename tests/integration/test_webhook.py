@@ -5,6 +5,7 @@ Tests webhook handling with realistic Telegram payloads.
 """
 import pytest
 from unittest.mock import Mock, patch
+from freezegun import freeze_time
 
 from storage import RedisStorage
 from services import TelegramService, ReservationService, PaymentReminderService
@@ -122,6 +123,48 @@ class TestTelegramWebhook:
 
         # Check payment confirmation called
         self.payment_reminder.confirm_payment.assert_called_once_with(chat_id)
+
+    def test_payment_interruption_keeps_reminder_and_offers_official_links(self):
+        self.storage.save_payment_status(PaymentStatus(7, reminder_active=True))
+        self.client.post("/telebot", json={"message": {"chat": {"id": 7}, "text": "결제 취소"}})
+        self.payment_reminder.confirm_payment.assert_not_called()
+        assert self.storage.get_payment_status(7).reminder_active
+        rows = self.telegram.send_message.call_args.kwargs["reply_markup"]["inline_keyboard"]
+        assert {"https://www.korail.com/ticket/" + path for path in (
+            "search/general", "mypage/cart", "reservation/list", "myticket/list"
+        )} <= {button.get("url") for row in rows for button in row}
+
+    def test_manual_confirmation_does_not_prove_issuance(self):
+        status = PaymentStatus(7)
+        assert status.issuance == "UNKNOWN"
+        status.completed = True
+        assert status.issuance == "CHECK_REQUIRED"
+        status.verification = "PAID"
+        assert status.issuance == "ISSUED"
+
+    def test_other_messages_do_not_confirm_payment(self):
+        self.storage.save_payment_status(PaymentStatus(7, reminder_active=True))
+        self.client.post("/telebot", json={"message": {"chat": {"id": 7}, "text": "아직 결제 안 했어요"}})
+        self.payment_reminder.confirm_payment.assert_not_called()
+        assert self.storage.get_payment_status(7).reminder_active
+
+    @freeze_time("2026-12-31 14:55:00")
+    def test_callback_preserves_pnr_and_clears_session_credentials(self):
+        from models import UserCredentials
+        self.storage.save_user_session(UserSession(7, credentials=UserCredentials("user", "pw")))
+        service = PaymentReminderService(self.storage, self.telegram)
+        self.payment_reminder.start_reminders.side_effect = service.start_reminders
+        with patch("services.payment_reminder_service.threading.Thread") as thread:
+            self.client.get("/telebot", query_string={
+                "chatId": "7", "msg": "예약 성공", "status": "0", "reservationId": "00123", "buyLimitDate": "20261231", "buyLimitTime": "235900",
+            })
+            status = self.storage.get_payment_status(7)
+            assert status.reservation_id == "00123"
+            assert status.deadline.isoformat() == "2026-12-31T23:59:00+09:00"
+            assert status.verification == "UNKNOWN"
+            assert self.storage.get_user_session(7).credentials is None
+            assert thread.call_args.kwargs["args"][2].korail_id == "user"
+            thread.return_value.start.assert_called_once()
 
     def test_webhook_post_ignores_edited_message(self):
         """Test webhook ignores edited messages."""

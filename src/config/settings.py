@@ -26,7 +26,11 @@ class Settings:
     TRAIN_SEARCH_MIN_INTERVAL: float = float(os.environ.get('TRAIN_SEARCH_MIN_INTERVAL') or os.environ.get('KORAIL_SEARCH_MIN_INTERVAL', '3.5'))
     TRAIN_SEARCH_MAX_INTERVAL: float = float(os.environ.get('TRAIN_SEARCH_MAX_INTERVAL') or os.environ.get('KORAIL_SEARCH_MAX_INTERVAL', '5.5'))
     TRAIN_STATION_LIST_URL: str = "https://smart.letskorail.com/classes/com.korail.mobile.common.stationdata"
-    TRAIN_PAYMENT_URL: str = "https://www.korail.com/ticket/myticket/list"
+    TRAIN_BOOKING_URL = "https://www.korail.com/ticket/search/general"
+    TRAIN_RESERVATION_URL = "https://www.korail.com/ticket/reservation/list"
+    TRAIN_CART_URL = "https://www.korail.com/ticket/mypage/cart"
+    TRAIN_TICKET_URL = "https://www.korail.com/ticket/myticket/list"
+    TRAIN_PAYMENT_URL = TRAIN_RESERVATION_URL
 
     # Backward compatibility aliases
     KORAIL_ADMIN_USER_ID = TRAIN_ADMIN_USER_ID
@@ -78,6 +82,7 @@ class Settings:
     )
 
     # Payment Reminder Configuration
+    # Legacy setting now caps in-memory verification credentials, never the payment deadline.
     PAYMENT_TIMEOUT_MINUTES: int = int(os.environ.get('PAYMENT_TIMEOUT_MINUTES', '10'))
     PAYMENT_REMINDER_INTERVAL_SECONDS: int = int(os.environ.get('PAYMENT_REMINDER_INTERVAL', '30'))
 
@@ -119,12 +124,6 @@ class Settings:
     MICRO_BREAK_MIN_SECONDS: float = float(os.environ.get('MICRO_BREAK_MIN_SECONDS', '60.0'))
     MICRO_BREAK_MAX_SECONDS: float = float(os.environ.get('MICRO_BREAK_MAX_SECONDS', '120.0'))
 
-    # WAF / Bot Mitigation Circuit Breaker (stepped cooldown: 15m -> 30m before abort)
-    WAF_COOLDOWN_SECONDS: int = int(os.environ.get('WAF_COOLDOWN_SECONDS', '900'))  # 15 minutes initial cooldown
-    WAF_COOLDOWN_SCHEDULE: list[int] = [
-        int(x.strip()) for x in os.environ.get('WAF_COOLDOWN_SCHEDULE', '900,1800').split(',') if x.strip()
-    ]
-    WAF_MAX_CONSECUTIVE_BLOCKS: int = int(os.environ.get('WAF_MAX_CONSECUTIVE_BLOCKS', '3'))
     RATE_LIMIT_COOLDOWN_SECONDS: int = int(os.environ.get('RATE_LIMIT_COOLDOWN_SECONDS', '10'))  # 10s cooldown for 429/temporary traffic
     MAINTENANCE_CHECK_MIN_INTERVAL: float = float(os.environ.get('MAINTENANCE_CHECK_MIN_INTERVAL', '180.0'))  # 3 minutes
     MAINTENANCE_CHECK_MAX_INTERVAL: float = float(os.environ.get('MAINTENANCE_CHECK_MAX_INTERVAL', '300.0'))  # 5 minutes

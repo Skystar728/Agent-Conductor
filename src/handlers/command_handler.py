@@ -3,6 +3,9 @@ import time
 from typing import Optional
 
 from config.settings import settings
+from services.waitlist import Waitlist
+from services.trip_alerts import TripAlerts, link_rows
+from models.deadlines import deadline_text
 from models import UserSession, UserProgress, UserCredentials
 from storage.base import StorageInterface
 from services import TelegramService, ReservationService, MessageTemplates, PaymentReminderService
@@ -55,6 +58,16 @@ class CommandHandler:
             )
             self.storage.save_user_session(session)
 
+        pending = self.storage.get_payment_status(chat_id)
+        multi = self.storage.get_multi_reservation_status(chat_id)
+        if ((pending and pending.reminder_active is True) or
+                (multi and multi.should_show_reminder() is True)):
+            self.telegram.send_message(
+                chat_id, "결제 확인을 기다리는 여정이 있습니다. /status 로 확인한 뒤 결제했다면 ‘결제완료’를 입력하세요. "
+                "알림과 탐색만 중단하려면 /cancel 을 입력하세요."
+            )
+            return
+
         # Reset session and credentials on /start for security (always require explicit login)
         session.reset(keep_credentials=False)
         session.in_progress = True
@@ -94,7 +107,6 @@ class CommandHandler:
         # Clear payment status and deactivate reminders
         payment_status = self.storage.get_payment_status(chat_id)
         if payment_status:
-            payment_status.completed = True
             payment_status.reminder_active = False
             self.storage.save_payment_status(payment_status)
             logger.debug(f"Cleared payment status for chat_id={chat_id}")
@@ -109,7 +121,7 @@ class CommandHandler:
         # Send cancellation message only if not already sent by reservation_service
         if not cancelled:
             markup = self.telegram.build_inline_keyboard([[("🚀 새 여정 시작 (/start)", "/start")]])
-            self.telegram.send_message(chat_id, "✅ 예약이 취소되었습니다.", reply_markup=markup)
+            self.telegram.send_message(chat_id, "봇 작업을 중단했습니다. 실제 승차권은 코레일+에서 확인하세요.", reply_markup=markup)
 
 
     def handle_subscribe(self, chat_id: int) -> None:
@@ -139,10 +151,35 @@ class CommandHandler:
         logger.info(f"Handling /status for chat_id={chat_id}")
 
         status_message = self.reservation.get_status(chat_id)
+        payment = self.storage.get_payment_status(chat_id)
+        if payment:
+            labels = {
+                "PAYMENT_PENDING": "결제 대기", "USER_CONFIRMED": "사용자 결제 확인 · 발권 확인 필요",
+                "ISSUED": "발권 확인", "UNPAID": "미결제 확인",
+                "CHECK_REQUIRED": "공식 앱 확인 필요", "DEADLINE_PASSED": "기한 경과 · 발권 확인 중",
+                "REMINDER_STOPPED": "알림 중단",
+            }
+            status_message += f"\n\n최근 예약 · {labels.get(payment.state, '확인 필요')}"
+            if payment.deadline:
+                status_message += "\n" + deadline_text(payment.deadline)
+        multi = self.storage.get_multi_reservation_status(chat_id)
+        if multi:
+            for seat in multi.reservations:
+                state = {"pending": "결제 대기", "paid": "사용자 결제 확인 · 발권 확인 필요", "cancelled": "취소",
+                         "check_required": "확인 필요"}.get(seat.status.value, "확인 필요")
+                if seat.is_expired():
+                    state = "기한 경과 · 발권 확인 필요"
+                status_message += f"\n좌석 {seat.seat_number} · {state} · {deadline_text(seat.expires_at)}"
+        waiting = Waitlist(self.storage, self.telegram).summary(chat_id)
+        if waiting:
+            status_message += "\n\n예약대기 알림 (한국 시각)\n" + waiting
+        trips = TripAlerts(self.storage, self.telegram).summary(chat_id)
+        if trips:
+            status_message += "\n\n출발·도착 알림 (예정 시각)\n" + trips
         user_res = self.storage.get_running_reservation(chat_id)
-        markup = None
+        markup = {"inline_keyboard": [[{"text": "출발·도착 알림 관리", "callback_data": "/trip"}]] + link_rows()}
         if not user_res:
-            markup = self.telegram.build_inline_keyboard([[("🚀 새 여정 시작 (/start)", "/start")]])
+            markup["inline_keyboard"].append([{"text": "🚀 새 여정 시작 (/start)", "callback_data": "/start"}])
         self.telegram.send_message(chat_id, status_message, reply_markup=markup)
 
     def handle_edit(self, chat_id: int) -> None:
@@ -429,6 +466,13 @@ class CommandHandler:
             self.handle_start(chat_id)
         elif command == "/cancel":
             self.handle_cancel(chat_id)
+        elif command == "/korail":
+            self.telegram.send_message(chat_id, "코레일+ 앱 또는 공식 웹에서 예매와 승차권을 확인하세요.",
+                                       reply_markup={"inline_keyboard": link_rows()})
+        elif command == "/trip":
+            TripAlerts(self.storage, self.telegram).command(chat_id, args)
+        elif command == "/waitlist":
+            self.telegram.send_message(chat_id, Waitlist(self.storage, self.telegram).command(chat_id, args))
         elif command == "/status":
             self.handle_status(chat_id)
         elif command == "/help":

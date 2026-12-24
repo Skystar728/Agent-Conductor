@@ -7,6 +7,7 @@ from config.settings import settings
 from models import MultiReservationStatus, SingleReservationInfo, ReservationPaymentStatus
 from storage.base import StorageInterface
 from services.telegram_service import TelegramService
+from services.trip_alerts import link_rows
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -96,6 +97,9 @@ class MultiReservationReminderService:
                     logger.info(f"Status deleted, stopping reminders for chat_id={chat_id}")
                     break
 
+                expired = self._update_expired_reservations(status)
+                if expired and not status.manually_stopped:
+                    self.telegram.send_message(chat_id, "결제 기한이 지난 좌석이 있습니다. 코레일+에서 발권 여부를 확인해 주세요.")
                 # Check if should show reminder
                 if not status.should_show_reminder():
                     # Determine why we're stopping
@@ -105,20 +109,25 @@ class MultiReservationReminderService:
                         logger.info(f"No pending reservations left, ending reminders for chat_id={chat_id}")
                     break
 
-                # Update expired status for all reservations
-                self._update_expired_reservations(status)
+
+                urgent = status.get_most_urgent_reservation()
+                if urgent and urgent.get_remaining_seconds() > 600:
+                    time.sleep(min(30, max(1, urgent.get_remaining_seconds() - 600)))
+                    continue
 
                 # Generate and send reminder message
                 message = self._generate_reminder_message(status)
-                self.telegram.send_message(chat_id, message)
+                self.telegram.send_message(chat_id, message, reply_markup={"inline_keyboard": link_rows()})
 
                 # Wait before next reminder
-                time.sleep(self.interval)
+                urgent = status.get_most_urgent_reservation()
+                if urgent:
+                    time.sleep(min(max(1, self.interval), urgent.get_remaining_seconds()))
 
         except Exception as e:
             logger.error(f"Error in reminder loop for chat_id={chat_id}: {e}", exc_info=True)
 
-    def _update_expired_reservations(self, status: MultiReservationStatus) -> None:
+    def _update_expired_reservations(self, status: MultiReservationStatus) -> bool:
         """
         Update status of expired reservations.
 
@@ -137,6 +146,7 @@ class MultiReservationReminderService:
 
         if updated:
             self.storage.save_multi_reservation_status(status)
+        return updated
 
     def _generate_reminder_message(self, status: MultiReservationStatus) -> str:
         """
@@ -162,7 +172,7 @@ class MultiReservationReminderService:
                 if reservation.is_expired():
                     # Should have been marked as expired by _update_expired_reservations
                     # but show as expired anyway
-                    lines.append(f"좌석 {seat_num}: ❌ 시간 만료")
+                    lines.append(f"좌석 {seat_num}: 기한 경과 · 발권 확인 필요")
                 else:
                     remaining = reservation.get_remaining_minutes_display()
 
@@ -173,11 +183,14 @@ class MultiReservationReminderService:
                     else:
                         lines.append(f"좌석 {seat_num}: ⏳ 대기 중 (남은 시간: {remaining})")
 
+            elif reservation.status == ReservationPaymentStatus.CHECK_REQUIRED:
+                lines.append(f"좌석 {seat_num}: 결제 기한 확인 필요")
+
             elif reservation.status == ReservationPaymentStatus.PAID:
-                lines.append(f"좌석 {seat_num}: ✅ 결제 완료")
+                lines.append(f"좌석 {seat_num}: ✅ 사용자 결제 확인")
 
             elif reservation.status == ReservationPaymentStatus.EXPIRED:
-                lines.append(f"좌석 {seat_num}: ❌ 시간 만료")
+                lines.append(f"좌석 {seat_num}: 기한 경과 · 발권 확인 필요")
 
             elif reservation.status == ReservationPaymentStatus.CANCELLED:
                 lines.append(f"좌석 {seat_num}: 🚫 취소됨")
@@ -192,7 +205,7 @@ class MultiReservationReminderService:
         lines.append(f"\n📊 현황: 대기 {pending_count}개 | 완료 {paid_count}개 | 만료 {expired_count}개")
 
         if pending_count > 0:
-            lines.append(f"\n💡 결제 후 아무 메시지나 입력하면 알림이 중단됩니다.")
+            lines.append(f"\n💡 결제 후 ‘결제완료’를 입력하면 알림이 중단됩니다.")
             lines.append(f"📱 스마트폰: '코레일톡' 앱 ➡️ 하단 [승차권 확인/장바구니]")
             lines.append(f"🌐 웹 결제: {settings.KORAIL_PAYMENT_URL}")
 
@@ -235,7 +248,7 @@ class MultiReservationReminderService:
             return False
 
         for reservation in status.reservations:
-            if reservation.status == ReservationPaymentStatus.PENDING:
+            if reservation.status == ReservationPaymentStatus.PENDING and not reservation.is_expired():
                 reservation.status = ReservationPaymentStatus.PAID
 
         status.manually_stopped = True

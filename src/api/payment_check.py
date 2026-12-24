@@ -33,14 +33,14 @@ class PaymentCheckAPI(Resource):
             chatId: Telegram chat ID
 
         Returns:
-            JSON: {"completed": bool}
+            JSON with completion and separate server verification status
         """
         try:
             chat_id_str = request.args.get('chatId')
 
             if not chat_id_str:
                 logger.warning("Payment check called without chatId")
-                return {'completed': False}
+                return {'completed': False, 'verification': 'UNKNOWN'}
 
             chat_id = int(chat_id_str)
 
@@ -50,14 +50,16 @@ class PaymentCheckAPI(Resource):
             if payment_status:
                 completed = payment_status.completed
                 logger.debug(f"Payment status for chat_id={chat_id}: {completed}")
-                return {'completed': completed}
+                return {'completed': completed, 'verification': payment_status.verification,
+                        'state': payment_status.state, 'issuance': payment_status.issuance,
+                        'deadline': payment_status.deadline.isoformat() if payment_status.deadline else None}
             else:
                 logger.debug(f"No payment status found for chat_id={chat_id}")
-                return {'completed': False}
+                return {'completed': False, 'verification': 'UNKNOWN'}
 
         except ValueError as e:
             logger.error(f"Invalid chat_id format: {e}")
-            return {'completed': False}
+            return {'completed': False, 'verification': 'UNKNOWN'}
         except Exception as e:
             logger.error(f"Error checking payment status: {e}", exc_info=True)
-            return {'completed': False}
+            return {'completed': False, 'verification': 'UNKNOWN'}

@@ -11,6 +11,7 @@ from models import (
     SingleReservationInfo, ReservationPaymentStatus
 )
 from storage.base import StorageInterface
+from models.deadlines import seconds_left
 from config.settings import settings
 from utils.logger import get_logger
 from utils.crypto import CryptoUtil
@@ -161,8 +162,7 @@ class RedisStorage(StorageInterface):
         """Save payment status."""
         key = f"payment_status:{status.chat_id}"
         data = json.dumps(self._serialize_payment_status(status))
-        # Set with TTL (payment timeout + buffer)
-        ttl = (settings.PAYMENT_TIMEOUT_MINUTES + 5) * 60
+        ttl = seconds_left(status.deadline) + 3600
         self.redis.setex(key, ttl, data)
 
     def delete_payment_status(self, chat_id: int) -> None:
@@ -265,8 +265,7 @@ class RedisStorage(StorageInterface):
         """Save multi-reservation status."""
         key = f"multi_reservation_status:{status.chat_id}"
         data = json.dumps(self._serialize_multi_reservation_status(status))
-        # Set with TTL
-        ttl = (settings.PAYMENT_TIMEOUT_MINUTES + 5) * 60
+        ttl = max((seconds_left(r.expires_at) for r in status.reservations), default=0) + 3600
         self.redis.setex(key, ttl, data)
 
     def delete_multi_reservation_status(self, chat_id: int) -> None:
@@ -300,7 +299,7 @@ class RedisStorage(StorageInterface):
 
     # ==================== Partial Reservation Management (Random Seating) ====================
 
-    def save_partial_reservation(self, chat_id: int, seat_index: int, reservation_data: dict) -> None:
+    def save_partial_reservation(self, chat_id: int, seat_index: int, reservation_data: dict, deadline=None) -> None:
         """
         Save a partial reservation for random seating.
 
@@ -320,8 +319,7 @@ class RedisStorage(StorageInterface):
         reservations[seat_index] = reservation_data
 
         data = json.dumps(reservations)
-        # TTL: 2 hours (enough for multiple reservations)
-        self.redis.setex(key, 7200, data)
+        self.redis.setex(key, max(7200, seconds_left(deadline) + 3600), data)
         logger.info(f"Saved partial reservation {seat_index} for chat_id={chat_id}")
 
     def get_partial_reservations(self, chat_id: int) -> List[dict]:
@@ -349,11 +347,11 @@ class RedisStorage(StorageInterface):
         value = self.redis.get(key)
         return int(value) if value is not None else None
 
-    def set_current_seat_index(self, chat_id: int, index: Optional[int]) -> None:
+    def set_current_seat_index(self, chat_id: int, index: Optional[int], deadline=None) -> None:
         """Set the current seat index being reserved."""
         key = f"current_seat_index:{chat_id}"
         if index is not None:
-            self.redis.setex(key, 7200, str(index))  # 2 hour TTL
+            self.redis.setex(key, seconds_left(deadline) + 60 if deadline else 7200, str(index))
         else:
             self.redis.delete(key)
 
@@ -368,14 +366,14 @@ class RedisStorage(StorageInterface):
         self.redis.setex(key, 60, "1")  # 60s TTL
         logger.info(f"Marked payment ready for seat {seat_index}, chat_id={chat_id}")
 
-    def wait_for_payment(self, chat_id: int, seat_index: int, timeout: int = 600) -> bool:
+    def wait_for_payment(self, chat_id: int, seat_index: int, timeout: int) -> bool:
         """
         Wait for payment confirmation with polling.
 
         Args:
             chat_id: User chat ID
             seat_index: Seat index (0-based)
-            timeout: Maximum wait time in seconds (default 10 minutes)
+            timeout: Remaining seconds until the reservation deadline
 
         Returns:
             True if payment confirmed within timeout, False otherwise
@@ -528,6 +526,9 @@ class RedisStorage(StorageInterface):
             "chat_id": status.chat_id,
             "reminder_active": status.reminder_active,
             "completed": status.completed,
+            "reservation_id": status.reservation_id,
+            "verification": status.verification,
+            "deadline": status.deadline.isoformat() if status.deadline else None,
             "reservation_time": status.reservation_time.isoformat() if status.reservation_time else None
         }
 
@@ -537,6 +538,9 @@ class RedisStorage(StorageInterface):
             chat_id=data["chat_id"],
             reminder_active=data["reminder_active"],
             completed=data["completed"],
+            reservation_id=data.get("reservation_id"),
+            verification=data.get("verification", "UNKNOWN"),
+            deadline=datetime.fromisoformat(data["deadline"]) if data.get("deadline") else None,
             reservation_time=datetime.fromisoformat(data["reservation_time"]) if data.get("reservation_time") else None
         )
 
@@ -548,7 +552,7 @@ class RedisStorage(StorageInterface):
                 {
                     "reservation_id": r.reservation_id,
                     "reserved_at": r.reserved_at.isoformat(),
-                    "expires_at": r.expires_at.isoformat(),
+                    "expires_at": r.expires_at.isoformat() if r.expires_at else None,
                     "status": r.status.value if hasattr(r.status, 'value') else r.status,
                     "seat_number": r.seat_number,
                     "train_info": r.train_info
@@ -567,7 +571,7 @@ class RedisStorage(StorageInterface):
                 reservation_id=r["reservation_id"],
                 reservation_obj=None,  # Can't serialize actual reservation object
                 reserved_at=datetime.fromisoformat(r["reserved_at"]),
-                expires_at=datetime.fromisoformat(r["expires_at"]),
+                expires_at=datetime.fromisoformat(r["expires_at"]) if r.get("expires_at") else None,
                 status=ReservationPaymentStatus(r["status"]) if isinstance(r["status"], str) else r["status"],
                 seat_number=r["seat_number"],
                 train_info=r["train_info"]

@@ -43,9 +43,10 @@ class TelegramService:
             }
             if reply_markup:
                 payload["reply_markup"] = reply_markup
-                response = self.session.post(url, json=payload, timeout=10)
-            else:
-                response = self.session.post(url, json=payload, timeout=10)
+            response = self.session.post(url, json=payload, timeout=10)
+            # A rejected keyboard must not suppress a reservation or payment notice.
+            if reply_markup and response.status_code == 400 and "button" in response.text.lower():
+                response = self.session.post(url, json={"chat_id": chat_id, "text": cleaned_text}, timeout=10)
 
             response.raise_for_status()
             logger.info(f"Message sent to chat_id={chat_id}")
@@ -109,6 +110,9 @@ class TelegramService:
         commands = [
             {"command": "start", "description": "🚀 열차 여정 시작"},
             {"command": "status", "description": "📊 현재 여정 상태 확인"},
+            {"command": "korail", "description": "코레일+ 앱과 공식 웹 열기"},
+            {"command": "trip", "description": "출발·도착 알림 등록 및 관리"},
+            {"command": "waitlist", "description": "예약대기 확인 알림 등록 및 관리"},
             {"command": "cancel", "description": "❌ 진행 중인 여정 취소"},
             {"command": "help", "description": "💡 사용 방법 및 명령어 안내"},
             {"command": "edit", "description": "✏️ 여정 조건 수정"},

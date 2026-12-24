@@ -1,6 +1,7 @@
 """
 Application entry point for Agent-Conductor.
 """
+import os
 import sys
 from flask import Flask
 from flask_restful import Api
@@ -8,6 +9,9 @@ from flask_cors import CORS
 
 from config.settings import settings
 from storage.redis import RedisStorage
+from services.waitlist import Waitlist
+from services.trip_alerts import TripAlerts
+from services.multi_reservation_reminder_service import MultiReservationReminderService
 from services import (
     TelegramService,
     ReservationService,
@@ -92,11 +96,18 @@ logger.info(
     f"Search interval: {settings.KORAIL_SEARCH_MIN_INTERVAL}~"
     f"{settings.KORAIL_SEARCH_MAX_INTERVAL}s"
 )
-logger.info(f"Payment timeout: {settings.PAYMENT_TIMEOUT_MINUTES}min")
 logger.info(f"Reminder interval: {settings.PAYMENT_REMINDER_INTERVAL_SECONDS}s")
 logger.info("="*60)
 
 if __name__ == '__main__':
+    if not settings.FLASK_DEBUG or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
+        Waitlist(storage, telegram_service).start()
+        TripAlerts(storage, telegram_service).start()
+        payment_reminder_service.restore_reminders()
+        multi_reminders = MultiReservationReminderService(storage, telegram_service)
+        for status in storage.get_all_multi_reservation_statuses():
+            if not status.manually_stopped:
+                multi_reminders.start_reminders(status.chat_id)
     logger.info("Starting Flask application...")
     application.run(
         debug=settings.FLASK_DEBUG,

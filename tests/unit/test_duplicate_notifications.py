@@ -42,7 +42,7 @@ class TestDuplicateNotifications(unittest.TestCase):
 
         # telegram.send_message should be called exactly once
         telegram.send_message.assert_called_once()
-        assert telegram.send_message.call_args[0] == (12345, "✅ 예약이 취소되었습니다.")
+        assert telegram.send_message.call_args[0] == (12345, "봇 작업을 중단했습니다. 실제 승차권은 코레일+에서 확인하세요.")
 
     def test_single_payment_confirmation_sends_once_immediately(self):
         """When user confirms payment, confirm_payment sends completion message immediately and once."""

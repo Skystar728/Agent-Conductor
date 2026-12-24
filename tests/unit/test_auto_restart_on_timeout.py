@@ -1,111 +1,108 @@
-"""Unit tests for automatic reservation restart on 10-minute payment timeout."""
-import unittest
-from unittest.mock import MagicMock, patch
+"""Regression tests for payment verification without destructive timeout actions."""
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
-from services.payment_reminder_service import PaymentReminderService
-from models import PaymentStatus, TrainSearchParams
+import pytest
+
+from models.deadlines import now_kst
+from models import PaymentStatus, UserCredentials
+from services.payment_reminder_service import PaymentReminderService, PaymentVerification
+from utils.korail_compat import KorailClient
+from utils.netfunnel import NetFunnelClient
 
 
-class TestAutoRestartOnTimeout(unittest.TestCase):
-    """Test suite for payment timeout auto-restart logic."""
+@pytest.fixture
+def reminder():
+    service = PaymentReminderService(Mock(), Mock(), Mock())
+    service.storage.get_payment_status.return_value = PaymentStatus(
+        chat_id=7, reminder_active=True, deadline=now_kst(), reservation_id="00123"
+    )
+    client = Mock()
+    client.login.return_value = True
+    client.issued_reservation_ids.return_value = set()
+    client.reservations.return_value = []
+    service._create_korail_client = Mock(return_value=client)
+    return service, client
 
-    def setUp(self):
-        self.storage = MagicMock()
-        self.telegram = MagicMock()
-        self.reservation_service = MagicMock()
-        self.service = PaymentReminderService(
-            self.storage,
-            self.telegram,
-            self.reservation_service
-        )
-        self.service.max_retries = 3
 
-        self.sample_params = TrainSearchParams(
-            dep_date="20260925",
-            src_locate="서울",
-            dst_locate="부산",
-            dep_time="090000",
-            max_dep_time="1200",
-            train_type="100",
-            train_type_display="KTX",
-            special_option="GENERAL_FIRST",
-            special_option_display="일반실 우선",
-            passenger_count=1,
-            seat_strategy="consecutive"
-        )
+@pytest.mark.parametrize("issued,pending,expected", [
+    ({"00123"}, [], PaymentVerification.PAID),
+    ({"123"}, [], PaymentVerification.UNKNOWN),
+    ({"other"}, ["00123"], PaymentVerification.UNPAID),
+    (set(), ["other"], PaymentVerification.UNKNOWN),
+    (set(), [], PaymentVerification.UNKNOWN),
+])
+def test_timeout_never_cancels_or_restarts(reminder, issued, pending, expected):
+    service, client = reminder
+    client.issued_reservation_ids.return_value = issued
+    client.reservations.return_value = [SimpleNamespace(rsv_id=r) for r in pending]
+    service._reminder_loop(7, credentials=UserCredentials("user", "pw"))
+    status = service.storage.save_payment_status.call_args.args[0]
+    assert status.verification == expected.value
+    assert status.completed is (expected is PaymentVerification.PAID)
+    assert not status.reminder_active
+    service.reservation_service.restart_reservation.assert_not_called()
+    client.cancel.assert_not_called()
+    client.close.assert_called_once()
+    service.telegram.send_message.assert_called_once()
 
-    @patch.object(PaymentReminderService, '_cleanup_unpaid_korail_reservations')
-    def test_auto_restart_when_retries_available(self, mock_cleanup):
-        """When timeout occurs and retry count <= 3, restart_reservation should be called."""
-        chat_id = 12345
-        self.storage.get_last_search_params.return_value = self.sample_params
-        self.storage.increment_retry_count.return_value = 1
 
-        self.service._handle_timeout_restart(chat_id)
+@pytest.mark.parametrize("error", [TimeoutError(), RuntimeError("HTTP 403"), ValueError("malformed")])
+def test_failed_verification_has_no_followup_request(reminder, error):
+    service, client = reminder
+    client.issued_reservation_ids.side_effect = error
+    service._reminder_loop(7, credentials=UserCredentials("user", "pw"))
+    assert service.storage.save_payment_status.call_args.args[0].verification == "UNKNOWN"
+    assert "확인하지 못했습니다" in service.telegram.send_message.call_args.args[1]
+    client.reservations.assert_not_called()
+    client.cancel.assert_not_called()
+    service.reservation_service.restart_reservation.assert_not_called()
 
-        # Should cleanup unpaid reservations on Korail
-        mock_cleanup.assert_called_once_with(chat_id)
 
-        # Should increment retry count
-        self.storage.increment_retry_count.assert_called_once_with(chat_id)
+def test_no_reference_or_credentials_fails_closed(reminder):
+    service, _ = reminder
+    assert service._verify_korail_payment(None, UserCredentials("user", "pw")) is PaymentVerification.UNKNOWN
+    assert service._verify_korail_payment("00123", None) is PaymentVerification.UNKNOWN
+    service._create_korail_client.assert_not_called()
 
-        # Should send restart message to user
-        self.telegram.send_message.assert_called_once()
-        msg = self.telegram.send_message.call_args[0][1]
-        self.assertIn("부재중", msg)
-        self.assertIn("재시작합니다", msg)
-        self.assertIn("1/3회", msg)
 
-        # Should trigger restart_reservation
-        self.reservation_service.restart_reservation.assert_called_once_with(chat_id, self.sample_params)
+def test_stale_timer_cannot_finish_new_reservation(reminder):
+    service, client = reminder
+    service.storage.get_payment_status.side_effect = [
+        PaymentStatus(7, reminder_active=True, deadline=now_kst(), reservation_id="00123"),
+        PaymentStatus(7, reminder_active=True, deadline=now_kst(), reservation_id="OTHER"),
+    ]
+    client.issued_reservation_ids.return_value = {"00123"}
+    service._reminder_loop(7, credentials=UserCredentials("user", "pw"))
+    service.storage.save_payment_status.assert_not_called()
+    service.telegram.send_message.assert_not_called()
 
-    @patch.object(PaymentReminderService, '_cleanup_unpaid_korail_reservations')
-    def test_stop_when_max_retries_exceeded(self, mock_cleanup):
-        """When retry count exceeds max_retries, do not restart and notify user."""
-        chat_id = 12345
-        self.storage.get_last_search_params.return_value = self.sample_params
-        self.storage.increment_retry_count.return_value = 4  # Exceeded 3
 
-        self.service._handle_timeout_restart(chat_id)
+def test_same_day_ticket_without_pnr_does_not_match():
+    client = KorailClient("user", "pw", auto_login=False)
+    data = {"strResult": "SUCC", "reservation_list": [{"ticket_list": [{"train_info": [
+        {"h_run_dt": "20261223"}, {"h_run_dt": "20261223", "h_pnr_no": "00456"}
+    ]}]}]}
+    with patch.object(client._session, "post"), patch.object(client, "_parse_response_json", return_value=data):
+        assert client.issued_reservation_ids() == {"00456"}
+    client.close()
 
-        # Should NOT call restart_reservation
-        self.reservation_service.restart_reservation.assert_not_called()
 
-        # Should send final termination message
-        self.telegram.send_message.assert_called_once()
-        msg = self.telegram.send_message.call_args[0][1]
-        self.assertIn("최대 재시도 횟수(3회)에 도달하여 탐색을 종료합니다", msg)
+def test_queue_403_does_not_enter_protected_request():
+    session = Mock()
+    session.post.return_value.status_code = 403
+    with pytest.raises(PermissionError):
+        with NetFunnelClient(session).enter("search"):
+            pytest.fail("request must not proceed")
+    session.post.assert_called_once()
 
-        # Should reset retry count and delete backup params
-        self.storage.reset_retry_count.assert_called_once_with(chat_id)
-        self.storage.delete_last_search_params.assert_called_once_with(chat_id)
 
-    @patch.object(PaymentReminderService, '_verify_korail_payment')
-    @patch.object(PaymentReminderService, '_handle_timeout_restart')
-    def test_bypass_restart_if_user_already_paid(self, mock_restart, mock_verify):
-        """If Korail verification detects tickets paid, do not restart and complete."""
-        chat_id = 12345
-        mock_verify.return_value = True
-
-        status = PaymentStatus(chat_id=chat_id, completed=False, reminder_active=True)
-        self.storage.get_payment_status.return_value = status
-
-        with patch('time.sleep', return_value=None):
-            self.service.timeout_minutes = 0  # Trigger timeout immediately
-            self.service.interval_seconds = 10
-            self.service._reminder_loop(chat_id)
-
-        # Verify called
-        mock_verify.assert_called_once_with(chat_id)
-
-        # Restart should NOT be called
-        mock_restart.assert_not_called()
-
-        # Should send completion message
-        self.telegram.send_message.assert_called_once()
-        msg = self.telegram.send_message.call_args[0][1]
-        self.assertIn("리마인더가 중단되었습니다", msg)
-
-        # Storage cleanup
-        self.storage.reset_retry_count.assert_called_once_with(chat_id)
-        self.storage.delete_last_search_params.assert_called_once_with(chat_id)
+def test_verification_login_denied_stops_before_ticket_query(reminder):
+    service, client = reminder
+    client.login.side_effect = RuntimeError("HTTP 403")
+    service._reminder_loop(7, credentials=UserCredentials("user", "pw"))
+    assert service.storage.save_payment_status.call_args.args[0].verification == "UNKNOWN"
+    client.issued_reservation_ids.assert_not_called()
+    client.reservations.assert_not_called()
+    client.close.assert_called_once()
+    service.reservation_service.restart_reservation.assert_not_called()

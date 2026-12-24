@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 
 from storage import RedisStorage
 from services import TelegramService, PaymentReminderService
+from models.deadlines import now_kst
 from models import PaymentStatus
 
 
@@ -79,7 +80,7 @@ class TestPaymentReminderService:
         """Test that reminder thread is started."""
         chat_id = 12345
 
-        self.service.start_reminders(chat_id)
+        self.service.start_reminders(chat_id, deadline=now_kst() + timedelta(minutes=5))
 
         # Thread should have been created and started
         mock_thread.assert_called_once()
