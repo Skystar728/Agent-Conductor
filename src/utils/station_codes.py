@@ -93,12 +93,12 @@ class StationManager:
             logger.warning("StationManager: Will operate without Redis caching")
             self._redis_client = None
 
-    def _fetch_stations_from_api(self) -> Set[str]:
+    def _fetch_stations_from_api(self) -> Optional[Set[str]]:
         """
         Fetch station list from Korail API.
 
         Returns:
-            Set of station names
+            Set of station names on success, or None on failure
         """
         try:
             logger.info("Fetching station data from Korail API...")
@@ -120,20 +120,20 @@ class StationManager:
                         logger.info(f"Successfully fetched {len(stations)} stations from API")
                         return stations
                 logger.warning(f"Unexpected API response format: {type(data)}")
-                return FALLBACK_STATIONS
+                return None
 
             logger.warning(f"API returned status code {response.status_code}")
-            return FALLBACK_STATIONS
+            return None
 
         except requests.exceptions.Timeout:
             logger.warning("API request timed out, using fallback station list")
-            return FALLBACK_STATIONS
+            return None
         except requests.exceptions.RequestException as e:
             logger.error(f"Failed to fetch stations from API: {e}")
-            return FALLBACK_STATIONS
+            return None
         except Exception as e:
             logger.error(f"Unexpected error fetching station data: {e}", exc_info=True)
-            return FALLBACK_STATIONS
+            return None
 
     def _get_from_redis(self) -> Optional[Set[str]]:
         """
@@ -205,11 +205,12 @@ class StationManager:
         logger.info("Fetching fresh station data...")
         stations = self._fetch_stations_from_api()
 
-        # Save to Redis if not fallback
-        if stations != FALLBACK_STATIONS:
+        # Save to Redis whenever API fetch succeeds (even if identical to FALLBACK_STATIONS)
+        if stations:
             self._save_to_redis(stations)
+            return stations
 
-        return stations
+        return FALLBACK_STATIONS
 
 
 # Global station manager instance

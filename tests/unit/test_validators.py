@@ -490,5 +490,39 @@ class TestDateEnhancedValidation:
         assert valid is False
 
 
+class TestStationManagerCaching:
+    """Test Redis caching behavior in StationManager."""
+
+    def test_caches_api_result_even_when_identical_to_fallback(self, monkeypatch):
+        """Successful API fetch must be cached in Redis even if equal to FALLBACK_STATIONS."""
+        from unittest.mock import Mock
+        from utils.station_codes import FALLBACK_STATIONS, StationManager
+
+        manager = StationManager.__new__(StationManager)
+        manager._redis_client = Mock()
+        manager._get_from_redis = Mock(return_value=None)
+        manager._save_to_redis = Mock()
+        manager._fetch_stations_from_api = Mock(return_value=set(FALLBACK_STATIONS))
+
+        stations = manager.get_valid_stations()
+        assert stations == FALLBACK_STATIONS
+        manager._save_to_redis.assert_called_once_with(set(FALLBACK_STATIONS))
+
+    def test_does_not_cache_when_api_fetch_fails(self):
+        """Failed API fetch returns FALLBACK_STATIONS without caching."""
+        from unittest.mock import Mock
+        from utils.station_codes import FALLBACK_STATIONS, StationManager
+
+        manager = StationManager.__new__(StationManager)
+        manager._redis_client = Mock()
+        manager._get_from_redis = Mock(return_value=None)
+        manager._save_to_redis = Mock()
+        manager._fetch_stations_from_api = Mock(return_value=None)
+
+        stations = manager.get_valid_stations()
+        assert stations == FALLBACK_STATIONS
+        manager._save_to_redis.assert_not_called()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

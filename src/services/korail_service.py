@@ -63,9 +63,9 @@ class TrainService:
             target_dt = datetime(year, month, day, hh, mm, 0, tzinfo=kst)
             hours_until = (target_dt - now_kst).total_seconds() / 3600.0
             if hours_until > 48.0:
-                return max(base_min, 15.0), max(base_max, 25.0)
-            if hours_until > 12.0:
                 return max(base_min, 6.0), max(base_max, 10.0)
+            if hours_until > 12.0:
+                return max(base_min, 4.0), max(base_max, 6.5)
             return base_min, base_max
         except (ValueError, TypeError, IndexError):
             return base_min, base_max

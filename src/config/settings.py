@@ -23,8 +23,8 @@ class Settings:
     TRAIN_ADMIN_USER_ID: Optional[str] = os.environ.get('TRAIN_USERID') or os.environ.get('USERID')
     TRAIN_ADMIN_PASSWORD: Optional[str] = os.environ.get('TRAIN_USERPW') or os.environ.get('USERPW')
     TRAIN_SEARCH_INTERVAL: float = float(os.environ.get('TRAIN_SEARCH_INTERVAL') or os.environ.get('SEARCH_INTERVAL', '2.5'))  # seconds
-    TRAIN_SEARCH_MIN_INTERVAL: float = float(os.environ.get('TRAIN_SEARCH_MIN_INTERVAL') or os.environ.get('KORAIL_SEARCH_MIN_INTERVAL', '3.5'))
-    TRAIN_SEARCH_MAX_INTERVAL: float = float(os.environ.get('TRAIN_SEARCH_MAX_INTERVAL') or os.environ.get('KORAIL_SEARCH_MAX_INTERVAL', '5.5'))
+    TRAIN_SEARCH_MIN_INTERVAL: float = float(os.environ.get('TRAIN_SEARCH_MIN_INTERVAL') or os.environ.get('KORAIL_SEARCH_MIN_INTERVAL', '3.0'))
+    TRAIN_SEARCH_MAX_INTERVAL: float = float(os.environ.get('TRAIN_SEARCH_MAX_INTERVAL') or os.environ.get('KORAIL_SEARCH_MAX_INTERVAL', '4.5'))
     TRAIN_STATION_LIST_URL: str = "https://smart.letskorail.com/classes/com.korail.mobile.common.stationdata"
     TRAIN_BOOKING_URL = "https://www.korail.com/ticket/search/general"
     TRAIN_RESERVATION_URL = "https://www.korail.com/ticket/reservation/list"
