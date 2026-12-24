@@ -1,6 +1,5 @@
 """Payment reminder service."""
 import time
-import requests
 import threading
 from enum import Enum
 
@@ -10,6 +9,7 @@ from models.deadlines import seconds_left, now_kst
 from storage.base import StorageInterface
 from services.telegram_service import TelegramService, MessageTemplates
 from services.trip_alerts import link_rows
+from services.payment_actions import active_action
 from telegramBot.messages import Messages
 from utils.logger import get_logger
 
@@ -143,15 +143,17 @@ class PaymentReminderService:
                     self._send_reminder(chat_id, *divmod(remaining, 60))
 
             result = self._verify_korail_payment(status.reservation_id, credentials)
-            current = self.storage.get_payment_status(chat_id)
-            if not self._active(current, status.reservation_time) or current.reservation_id != status.reservation_id:
-                return
-            current.verification = result.value
-            current.completed = result is PaymentVerification.PAID
-            current.reminder_active = False
-            self.storage.save_payment_status(current)
-            self.storage.reset_retry_count(chat_id)
-            self.storage.delete_last_search_params(chat_id)
+            # Verification may take seconds. Re-check under the same lock as the payment button.
+            with self.storage.reservation_lock(chat_id):
+                current = self.storage.get_payment_status(chat_id)
+                if not self._active(current, status.reservation_time) or current.reservation_id != status.reservation_id:
+                    return
+                current.verification = result.value
+                current.completed = result is PaymentVerification.PAID
+                current.reminder_active = False
+                self.storage.save_payment_status(current)
+                self.storage.reset_retry_count(chat_id)
+                self.storage.delete_last_search_params(chat_id)
             if current.completed:
                 self.telegram.send_message(chat_id, "✅ 해당 예약번호의 발권을 확인했습니다.")
             else:
@@ -180,17 +182,12 @@ class PaymentReminderService:
             True if payment completed, False otherwise
         """
         try:
-            # Try internal storage first
+            # Redis is the only source of payment state.
             payment_status = self.storage.get_payment_status(chat_id)
             if payment_status and payment_status.completed:
                 return True
 
-            # Also check via API (for compatibility)
-            callback_url = f"{settings.CALLBACK_BASE_URL}/check_payment"
-            params = {"chatId": chat_id}
-            response = requests.get(callback_url, params=params, verify=False, timeout=5)
-            return response.json().get('completed', False)
-
+            return False
         except Exception as e:
             logger.error(f"Error checking payment status for chat_id={chat_id}: {e}")
             return False
@@ -209,13 +206,8 @@ class PaymentReminderService:
             self.storage.save_payment_status(payment_status)
             logger.info(f"Payment confirmed for chat_id={chat_id}")
         else:
-            # Create new status if not exists
-            payment_status = PaymentStatus(
-                chat_id=chat_id,
-                completed=True,
-                reminder_active=False
-            )
-            self.storage.save_payment_status(payment_status)
+            self.telegram.send_message(chat_id, "확인 대기 중인 결제가 없습니다.")
+            return
 
         # Clear retry count and backup params on successful confirmation
         self.storage.reset_retry_count(chat_id)
@@ -272,7 +264,7 @@ class PaymentReminderService:
     def _send_reminder(self, chat_id: int, minutes: int, seconds: int) -> None:
         """Send a payment reminder message."""
         message = MessageTemplates.payment_reminder(minutes, seconds)
-        self.telegram.send_message(chat_id, message, reply_markup={"inline_keyboard": link_rows(confirm_payment=True)})
+        self.telegram.send_message(chat_id, message, reply_markup={"inline_keyboard": link_rows(confirm_payment=active_action(self.storage, chat_id))})
         logger.debug(f"Sent payment reminder to chat_id={chat_id}, remaining={minutes}m {seconds}s")
 
     def _send_completion_message(self, chat_id: int) -> None:

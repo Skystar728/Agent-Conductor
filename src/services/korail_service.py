@@ -1,4 +1,5 @@
 import random
+from services import rail_errors
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List
@@ -10,6 +11,7 @@ from korail2 import (
 
 from config.settings import settings
 from utils.logger import get_logger
+from utils.netfunnel import QueueAdmissionError
 
 logger = get_logger(__name__)
 
@@ -77,42 +79,16 @@ class TrainService:
         low, high = self._get_adaptive_interval_bounds()
         return random.uniform(low, high)
 
-    @staticmethod
-    def _get_status_code(error: Exception) -> Optional[int]:
-        status_code = getattr(error, 'status_code', None)
-        if status_code is not None:
-            return status_code
-        return getattr(getattr(error, 'response', None), 'status_code', None)
-
-    def _is_waf_block_error(self, e: Exception, err_str: str) -> bool:
-        """Detect terminal access restrictions separately from transient congestion."""
-        if str(self._get_status_code(e)) == "403" or str(getattr(e, "code", "")) == "-2000":
-            return True
-        waf_keywords = [
-            "code: -2000",
-            "-2000",
-            "-8204",
-            "-8202",
-            "-8004",
-            "-4001",
-            "macro_err",
-            "SUPDATE",
-            "최신 버전으로 업데이트",
-            "최신버전으로 업데이트",
-            "dynaPathResultCode",
-            "매크로",
-            "안정적인 환경",
-            "미허가 도구",
-            "DynaPath",
-            "403 Forbidden",
-            "Forbidden"
-        ]
-        return any(kw in err_str for kw in waf_keywords) or "HTTP 403" in err_str
+    _get_status_code = staticmethod(rail_errors._get_status_code)
+    _is_waf_block_error = staticmethod(rail_errors._is_waf_block_error)
+    _is_rate_limit_error = staticmethod(rail_errors._is_rate_limit_error)
+    _is_maintenance_error = staticmethod(rail_errors._is_maintenance_error)
 
     def _stop_on_denial(self, error: Exception, stage: str) -> bool:
-        if not self._is_waf_block_error(error, str(error)):
+        queue_failure = isinstance(error, QueueAdmissionError)
+        if not queue_failure and not self._is_waf_block_error(error, str(error)):
             return False
-        codes = []
+        codes = ["대기열 승인 미확인"] if queue_failure else []
         if str(self._get_status_code(error)) == "403" or "HTTP 403" in str(error):
             codes.append("HTTP 403")
         if str(getattr(error, "code", "")) == "-2000" or "-2000" in str(error):
@@ -129,53 +105,6 @@ class TrainService:
                 logger.warning("Failed to close local client after access denial")
         logger.warning("Korail request stopped without retry (%s)", self._last_waf_error)
         return True
-
-    def _is_rate_limit_error(self, e: Exception, err_str: str) -> bool:
-        """Check if an error indicates rate limiting (HTTP 429) or transient retry requests."""
-        # 1. HTTP 429 status code
-        if self._get_status_code(e) == 429:
-            return True
-        # 2. Keywords indicating rate limit or '잠시 후 다시 시도'
-        rate_limit_keywords = [
-            "429",
-            "Too Many Requests",
-            "BT001",
-            "BT019",
-            "BT023",
-            "BT027",
-            "잠시 후 다시 시도",
-            "잠시 뒤 다시 시도",
-            "잠시 후 이용",
-            "잠시 뒤 이용",
-            "접속량이 많아",
-            "접속이 원활하지",
-            "사용자가 많아"
-        ]
-        return any(kw in err_str for kw in rate_limit_keywords)
-
-    def _is_maintenance_error(self, e: Exception, err_str: str) -> bool:
-        """Check if an error indicates Korail scheduled server maintenance."""
-        # 1. Check exception attribute if available (e.g. h_msg_cd == 'S000' or 'SEMGTK')
-        msg_code = getattr(e, 'msg_code', None) or getattr(e, 'h_msg_cd', None)
-        if msg_code in ('S000', 'SEMGTK'):
-            return True
-
-        # 2. Keywords indicating scheduled maintenance
-        maintenance_keywords = [
-            "S000",
-            "SEMGTK",
-            "일시중지",
-            "일시 중지",
-            "서비스를 일시",
-            "보다 편리한 서비스",
-            "시스템 점검",
-            "정기 점검",
-            "정기점검",
-            "점검시간",
-            "점검 시간",
-            "서비스 점검"
-        ]
-        return any(kw in err_str for kw in maintenance_keywords)
 
     def is_in_maintenance(self) -> bool:
         """Check if service is currently in scheduled maintenance standby mode."""
@@ -289,7 +218,7 @@ class TrainService:
                 self._password = password
                 self._last_login_time = time.time()
                 if self._in_maintenance:
-                    logger.info(f"🟢 [점검 종료 확인] 코레일 서버 재오픈! 로그인이 복구되었습니다: {username}")
+                    logger.info("login_restored")
                     self._in_maintenance = False
                     self._maintenance_notified = False
                     self._current_search_interval = None
@@ -299,9 +228,9 @@ class TrainService:
                         except Exception as m_err:
                             logger.error(f"Error in maintenance_listener: {m_err}")
                 else:
-                    logger.info(f"Korail login successful for user: {username}")
+                    logger.info("login_success")
             else:
-                logger.warning(f"Korail login failed for user: {username}")
+                logger.warning("login_failed")
 
             return self._logged_in
         except Exception as e:
@@ -312,7 +241,7 @@ class TrainService:
                 self._in_maintenance = True
                 logger.warning(f"🚧 [서버 점검 감지] 코레일 정기 점검 중 로그인 실패: {e}")
             else:
-                logger.error(f"Korail login error for user {username}: {e}")
+                logger.error("account_event")
             return False
 
     def _relogin(self) -> bool:
@@ -910,7 +839,7 @@ class TrainService:
                         f"Reserved seat {current_count}/{target_count} "
                         f"(attempt #{attempts})"
                     )
-                    logger.debug(f"Reservation details: {reservation}")
+                    logger.debug("reservation_received")
 
                     # Check if we've reached target
                     if current_count >= target_count:

@@ -49,6 +49,9 @@ class RedisStorage(StorageInterface):
 
     # ==================== User Session Management ====================
 
+    def reservation_lock(self, chat_id, timeout=60, blocking_timeout=5):
+        return self.redis.lock(f"reservation-lock:{chat_id}", timeout=timeout, blocking_timeout=blocking_timeout)
+
     def get_user_session(self, chat_id: int) -> Optional[UserSession]:
         """Get user session by chat ID."""
         key = f"user_session:{chat_id}"
@@ -67,7 +70,9 @@ class RedisStorage(StorageInterface):
         """Save or update user session with auto-expiry TTL (default 24h for active sessions)."""
         key = f"user_session:{session.chat_id}"
         data = json.dumps(self._serialize_user_session(session))
-        # Keep user session short-lived to prevent forgotten lingering sessions
+        if session.credentials:
+            ttl_seconds = min(ttl_seconds or 3600, 3600)
+        # Credential-bearing sessions have a bounded TTL even for persistent callers.
         if ttl_seconds:
             self.redis.setex(key, ttl_seconds, data)
         else:
@@ -385,9 +390,7 @@ class RedisStorage(StorageInterface):
 
         while time.time() - start_time < timeout:
             # Check if payment flag is set
-            if self.redis.get(key):
-                # Delete the flag
-                self.redis.delete(key)
+            if self.redis.getdel(key):
                 elapsed = int(time.time() - start_time)
                 logger.info(f"Payment confirmed after {elapsed}s")
                 return True
@@ -416,9 +419,7 @@ class RedisStorage(StorageInterface):
             "train_info": session.train_info,
             "credentials": {
                 "train_id": session.credentials.train_id,
-                "korail_id": session.credentials.korail_id,
-                "train_pw": CryptoUtil.encrypt(session.credentials.train_pw),
-                "korail_pw": CryptoUtil.encrypt(session.credentials.korail_pw)
+                "train_pw": CryptoUtil.encrypt(session.credentials.train_pw)
             } if session.credentials else None,
             "search_params": {
                 "dep_date": session.search_params.dep_date,
@@ -443,10 +444,9 @@ class RedisStorage(StorageInterface):
             c = data["credentials"]
             raw_id = c.get("train_id") or c.get("korail_id", "")
             raw_pw = c.get("train_pw") or c.get("korail_pw", "")
-            credentials = UserCredentials(
-                train_id=raw_id,
-                train_pw=CryptoUtil.decrypt(raw_pw)
-            )
+            password = CryptoUtil.decrypt(raw_pw)
+            if password or not raw_pw:
+                credentials = UserCredentials(train_id=raw_id, train_pw=password)
 
         search_params = None
         if data.get("search_params"):
@@ -481,6 +481,7 @@ class RedisStorage(StorageInterface):
         return {
             "chat_id": reservation.chat_id,
             "process_id": reservation.process_id,
+            "job_id": reservation.job_id,
             "train_id": reservation.train_id,
             "korail_id": reservation.korail_id,
             "search_params": {
@@ -516,6 +517,7 @@ class RedisStorage(StorageInterface):
             chat_id=data["chat_id"],
             process_id=data["process_id"],
             train_id=raw_id,
+            job_id=data.get("job_id"),
             korail_id=raw_id,
             search_params=search_params
         )

@@ -13,7 +13,9 @@ from utils.netfunnel import NetFunnelClient
 
 @pytest.fixture
 def reminder():
+    from contextlib import nullcontext
     service = PaymentReminderService(Mock(), Mock(), Mock())
+    service.storage.reservation_lock.return_value = nullcontext()
     service.storage.get_payment_status.return_value = PaymentStatus(
         chat_id=7, reminder_active=True, deadline=now_kst(), reservation_id="00123"
     )

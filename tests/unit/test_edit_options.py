@@ -128,6 +128,7 @@ class TestEditOptionFeature(unittest.TestCase):
         mock_proc = MagicMock()
         mock_proc.pid = 99
         mock_popen.return_value = mock_proc
+        self.storage.redis.exists.return_value = 0
 
         self.session.credentials = MagicMock()
         self.session.credentials.korail_id = "010-1234-5678"
@@ -147,7 +148,8 @@ class TestEditOptionFeature(unittest.TestCase):
             seat_strategy="consecutive"
         )
 
-        res = service.restart_reservation(self.chat_id, new_params)
+        with patch("services.reservation_service.owns_worker", return_value=True):
+            res = service.restart_reservation(self.chat_id, new_params)
         self.assertTrue(res)
         mock_os_kill.assert_called_once()
         mock_popen.assert_called_once()

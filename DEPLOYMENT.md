@@ -48,6 +48,9 @@ cd ~/korail_bot
 # .env 파일 생성
 cat > .env << 'EOF'
 BOTTOKEN=your_telegram_bot_token
+TELEGRAM_WEBHOOK_SECRET=
+ADMIN_PASSWORD=
+FLASK_DEBUG=False
 TRAIN_ADMIN_USER_ID=your_train_id
 TRAIN_ADMIN_PASSWORD=your_train_password
 ALLOW_LIST=010-1234-5678
@@ -62,6 +65,10 @@ chmod 600 .env
 ```
 
 ---
+
+## 인증 전환
+
+[웹훅 설정 순서](README.md#4-인증-전환-및-운영-전-확인)를 먼저 확인하세요. GitHub Actions를 사용할 때는 `TELEGRAM_WEBHOOK_SECRET`을 필수 저장소 비밀값으로 등록합니다. 관리자 인증을 사용할 경우 `BOT_ADMIN_PASSWORD`를 추가합니다. 배포 작업은 Telegram 웹훅을 자동 등록하지 않습니다.
 
 ## 🔄 배포 (자동)
 

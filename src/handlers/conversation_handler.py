@@ -610,6 +610,8 @@ class ConversationHandler:
         )
 
         if not success:
+            if self.storage.get_running_reservation(chat_id):
+                return
             logger.error(f"Failed to start reservation for chat_id={chat_id}")
             session.reset()
             self.storage.save_user_session(session)
@@ -621,7 +623,7 @@ class ConversationHandler:
         Allows natural language modifications (in-flight editing), status checks, or cancellation.
         """
         cleaned = text.strip()
-        logger.info(f"Handling running reservation input for chat_id={chat_id}: '{cleaned}'")
+        logger.info("reservation_input_received")
 
         # 1. Cancellation intent
         cancel_keywords = ["취소", "중단", "그만", "stop", "halt", "그만해", "작업 취소", "중지"]
@@ -972,7 +974,7 @@ class ConversationHandler:
 
     def _handle_natural_reservation_input(self, chat_id: int, text: str, session: UserSession) -> None:
         """Handle natural language reservation request or iterative slot updates."""
-        logger.info(f"Processing natural language reservation input for chat_id={chat_id}: '{text}'")
+        logger.info("natural_language_input_received")
 
         # Get existing slots if any
         current_slots = session.train_info.get("nl_slots", {})

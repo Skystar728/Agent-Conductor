@@ -48,8 +48,12 @@ def parse_netfunnel_response(text: str) -> Tuple[Optional[int], Dict[str, str], 
     return code, fields, node_url
 
 
+class QueueAdmissionError(RuntimeError):
+    """No explicit queue admission was received."""
+
+
 class NetFunnelClient:
-    """Lightweight fail-open NetFunnel queue admission helper."""
+    """Require positive admission before entering a protected operation."""
 
     HEADERS = {
         "User-Agent": "korailtalk",
@@ -78,7 +82,7 @@ class NetFunnelClient:
         resp = self._session.post(url, data=b"", headers=self.HEADERS, timeout=self.timeout)
         if getattr(resp, "status_code", 200) == 403:
             raise PermissionError("NetFunnel HTTP 403")
-        if getattr(resp, "status_code", 200) >= 400:
+        if getattr(resp, "status_code", 200) != 200:
             raise RuntimeError(f"NetFunnel HTTP {resp.status_code}")
         return resp.text
 
@@ -90,7 +94,7 @@ class NetFunnelClient:
         try:
             self._post(url)
         except Exception as err:
-            logger.debug(f"NetFunnel complete(5004) ignored: {err}")
+            logger.warning("queue_release_failed error=%s", type(err).__name__)
 
     @contextmanager
     def enter(self, action: str):
@@ -107,8 +111,7 @@ class NetFunnelClient:
         try:
             while True:
                 if time.monotonic() - started >= self.wait_limit:
-                    logger.debug(f"NetFunnel wait budget ({self.wait_limit}s) reached for {action}, continuing")
-                    break
+                    raise QueueAdmissionError("Queue wait expired")
                 base = (node_url or self.base_url).rstrip("/")
                 url = f"{base}/ts.wseq?{urlencode(params)}"
                 raw = self._post(url)
@@ -118,7 +121,10 @@ class NetFunnelClient:
                 if fields.get("key"):
                     key = fields["key"]
 
-                # 200 = admitted immediately; 201/202 = wait in queue; anything else = proceed fail-open
+                if not fields.get("key", "").strip() or time.monotonic() - started >= self.wait_limit:
+                    raise QueueAdmissionError("Queue admission unavailable")
+                if code == 200:
+                    break
                 if code in (201, 202) and key:
                     try:
                         ttl = max(1, min(10, int(fields.get("ttl", "1"))))
@@ -126,16 +132,15 @@ class NetFunnelClient:
                         ttl = 1
                     remaining = self.wait_limit - (time.monotonic() - started)
                     if remaining <= 0:
-                        break
+                        raise QueueAdmissionError("Queue wait expired")
                     time.sleep(min(ttl, remaining))
                     params = {"opcode": "5002", "key": key}
                     continue
-                break
-        except PermissionError:
+                raise QueueAdmissionError("Queue admission denied")
+        except (PermissionError, QueueAdmissionError):
             raise
-        except Exception as err:
-            # Fail-open so a transient NetFunnel outage never blocks train searches
-            logger.debug(f"NetFunnel admission skipped ({action}): {err}")
+        except Exception:
+            raise QueueAdmissionError("Queue unavailable") from None
 
         try:
             yield key

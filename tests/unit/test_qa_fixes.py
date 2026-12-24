@@ -193,16 +193,12 @@ class TestQAFixes:
         session.in_progress = True
         mock_storage.get_user_session.return_value = session
 
-        response = client.get(
-            '/telebot',
-            query_string={
-                'chatId': '12345',
-                'msg': '예약 실패 메시지',
-                'status': '1'
-            }
+        from services.reservation_events import ReservationEvents
+        ReservationEvents(mock_storage, mock_telegram, MagicMock(), MagicMock()).apply(
+            {"chatId": "12345", "msg": "예약 실패 메시지", "status": "1"}
         )
-        assert response.status_code == 200
+        assert client.get("/telebot").status_code == 405
         # Verify session was reset
         assert session.last_action == 0
         assert not session.in_progress
-        mock_storage.delete_running_reservation.assert_called_with(12345)
+        mock_storage.set_current_seat_index.assert_called_with(12345, None)

@@ -22,15 +22,15 @@ class TestCryptoUtil(unittest.TestCase):
         self.assertEqual(CryptoUtil.encrypt(""), "")
         self.assertEqual(CryptoUtil.decrypt(""), "")
 
-    def test_legacy_plaintext_compatibility(self):
-        """Test that unencrypted legacy plaintext is returned as-is."""
+    def test_legacy_plaintext_requires_login(self):
+        """Unencrypted credentials require login."""
         legacy_pw = "plain_unencrypted_pw"
-        self.assertEqual(CryptoUtil.decrypt(legacy_pw), legacy_pw)
+        self.assertEqual(CryptoUtil.decrypt(legacy_pw), "")
 
     def test_corrupted_token_fallback(self):
-        """Test that corrupted token falls back safely to original text."""
+        """Never pass a corrupt encrypted value to login."""
         corrupted = "gAAAAABcorruptedTokenHere12345"
-        self.assertEqual(CryptoUtil.decrypt(corrupted), corrupted)
+        self.assertEqual(CryptoUtil.decrypt(corrupted), "")
 
 
 if __name__ == '__main__':

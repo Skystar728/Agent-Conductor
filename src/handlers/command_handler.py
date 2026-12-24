@@ -1,10 +1,12 @@
 """Command handler for Telegram bot commands."""
+import hmac
 import time
 from typing import Optional
 
 from config.settings import settings
 from services.waitlist import Waitlist
-from services.trip_alerts import PAYMENT_CONFIRM_ROW, TripAlerts, link_rows
+from services.trip_alerts import TripAlerts, link_rows
+from services.payment_actions import active_action, payment_rows
 from models.deadlines import deadline_text
 from models import UserSession, UserProgress, UserCredentials
 from storage.base import StorageInterface
@@ -65,7 +67,7 @@ class CommandHandler:
             self.telegram.send_message(
                 chat_id, "결제 확인을 기다리는 여정이 있습니다. /status 로 확인한 뒤 결제했다면 아래 [✅ 결제완료] 버튼을 눌러 주세요. "
                 "알림과 탐색만 중단하려면 /cancel 을 입력하세요.",
-                reply_markup={"inline_keyboard": [list(PAYMENT_CONFIRM_ROW)]},
+                reply_markup={"inline_keyboard": payment_rows(active_action(self.storage, chat_id))},
             )
             return
 
@@ -178,11 +180,8 @@ class CommandHandler:
         if trips:
             status_message += "\n\n출발·도착 알림 (예정 시각)\n" + trips
         user_res = self.storage.get_running_reservation(chat_id)
-        has_pending_payment = bool(
-            (payment and payment.reminder_active and not payment.completed)
-            or (multi and multi.should_show_reminder())
-        )
-        rows = [[{"text": "출발·도착 알림 관리", "callback_data": "/trip"}]] + link_rows(confirm_payment=has_pending_payment)
+        action = active_action(self.storage, chat_id)
+        rows = [[{"text": "출발·도착 알림 관리", "callback_data": "/trip"}]] + link_rows(confirm_payment=action)
         markup = {"inline_keyboard": rows}
         if not user_res:
             markup["inline_keyboard"].append([{"text": "🚀 새 여정 시작 (/start)", "callback_data": "/start"}])
@@ -547,10 +546,10 @@ class CommandHandler:
         self.storage.set_waiting_for_admin_password(chat_id, False)
         self.storage.set_pending_admin_command(chat_id, None)
 
-        if password == settings.ADMIN_PASSWORD:
+        if settings.ADMIN_PASSWORD and hmac.compare_digest(password.encode(), settings.ADMIN_PASSWORD.encode()):
             self.storage.set_admin_authenticated(chat_id, True)
             self.telegram.send_message(chat_id, Messages.ADMIN_AUTH_SUCCESS)
-            logger.info(f"Admin authenticated: chat_id={chat_id}")
+            logger.info("admin_authenticated")
 
             # Execute pending command if exists
             if pending_command:

@@ -4,10 +4,25 @@ on:
     push:
         branches:
             - 'master'
+            - 'main'
+    pull_request:
     workflow_dispatch:
 
 jobs:
+  regression:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build test image
+        run: docker build -t agent-conductor:latest .
+      - name: Isolated Redis regression tests
+        run: sh tests/run_isolated.sh
+
   cicd:
+    needs: regression
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
     runs-on: ubuntu-latest
     steps:
     -
@@ -57,11 +72,15 @@ jobs:
             script: |
                 cd /home/${{ secrets.SSH_USERNAME }}/korail_bot || exit 1
 
+                test -n "${{ secrets.TELEGRAM_WEBHOOK_SECRET }}" || exit 1
                 # Create .env file with secrets
                 cat > .env << EOF
                 USERID=${{ secrets.ADMIN_USERID }}
                 USERPW=${{ secrets.ADMIN_PASSWD}}
                 BOTTOKEN=${{ secrets.TELEGRAM_BOTTOKEN }}
+                TELEGRAM_WEBHOOK_SECRET=${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
+                ADMIN_PASSWORD=${{ secrets.BOT_ADMIN_PASSWORD }}
+                FLASK_DEBUG=False
                 ALLOW_LIST=${{ vars.ALLOW_LIST }}
                 REDIS_HOST=redis
                 REDIS_PORT=6379

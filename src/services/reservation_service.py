@@ -1,14 +1,10 @@
 """Reservation orchestration service."""
-import subprocess
-import signal
 import os
-from typing import Optional
-from korail2 import TrainType, ReserveOption
+import signal
 
-from config.settings import settings
-from models import TrainSearchParams, RunningReservation, UserSession, UserProgress
+from models import TrainSearchParams, UserProgress
+from services.reservation_jobs import launch, owns_worker, serialized
 from storage.base import StorageInterface
-from services.korail_service import KorailService
 from services.telegram_service import TelegramService, MessageTemplates
 from utils.logger import get_logger
 
@@ -40,7 +36,16 @@ class ReservationService:
         self.storage = storage
         self.telegram = telegram_service
 
-    def start_reservation_process(
+    def start_reservation_process(self, chat_id, username, password, search_params):
+        if not self._start(chat_id, username, password, search_params):
+            return False
+        # Subscriber delivery can be slow. Do not hold the job lock during fan-out.
+        self.telegram.send_message(chat_id, MessageTemplates.reservation_started())
+        self._notify_subscribers_start(username, search_params)
+        return True
+
+    @serialized
+    def _start(
         self,
         chat_id: int,
         username: str,
@@ -60,51 +65,12 @@ class ReservationService:
             True if process started successfully
         """
         try:
-            # Check if reservation is already running for this user
-            existing = self.storage.get_running_reservation(chat_id)
-            if existing:
-                is_alive = True
-                if existing.process_id and existing.process_id != 9999999:
-                    try:
-                        os.kill(existing.process_id, 0)
-                    except (ProcessLookupError, PermissionError):
-                        is_alive = False
-                if is_alive or os.environ.get("PYTEST_CURRENT_TEST"):
-                    self.telegram.send_message(chat_id, "이미 진행 중인 예약이 있습니다.")
-                    return False
+            if (self.storage.get_running_reservation(chat_id)
+                    or self.storage.redis.exists(f"reservation-events:{chat_id}")):
+                self.telegram.send_message(chat_id, "이미 진행 중인 예약이 있습니다.")
+                return False
 
-            # Prepare subprocess arguments (password hidden from CLI args for security)
-            arguments = [
-                username,
-                "__REDIS__",
-                search_params.dep_date,
-                search_params.src_locate,
-                search_params.dst_locate,
-                search_params.dep_time,
-                search_params.train_type,
-                search_params.special_option,
-                str(chat_id),
-                search_params.max_dep_time,
-                str(search_params.passenger_count),
-                search_params.seat_strategy
-            ]
-
-            # Start background process
-            cmd = ['python', '-m', 'telegramBot.telebotBackProcess'] + arguments
-            proc = subprocess.Popen(cmd)
-
-            logger.info(
-                f"Started reservation process for chat_id={chat_id}, pid={proc.pid}"
-            )
-
-            # Save running reservation
-            reservation = RunningReservation(
-                chat_id=chat_id,
-                process_id=proc.pid,
-                korail_id=username,
-                search_params=search_params
-            )
-            self.storage.save_running_reservation(reservation)
+            proc = launch(self.storage, chat_id, username, search_params)
 
             # Update user session
             session = self.storage.get_user_session(chat_id)
@@ -112,18 +78,13 @@ class ReservationService:
                 session.process_id = proc.pid
                 self.storage.save_user_session(session)
 
-            # Notify subscribers
-            self._notify_subscribers_start(username, search_params)
-
-            # Send confirmation to user
-            self.telegram.send_message(chat_id, MessageTemplates.reservation_started())
-
             return True
 
         except Exception as e:
             logger.error(f"Failed to start reservation process: {e}")
             return False
 
+    @serialized
     def cancel_reservation(self, chat_id: int) -> bool:
         """
         Cancel a running reservation.
@@ -142,35 +103,26 @@ class ReservationService:
             reservation = self.storage.get_running_reservation(chat_id)
             if reservation:
                 korail_id = reservation.korail_id
-                if reservation.process_id != 9999999:
+                if owns_worker(reservation):
                     try:
                         os.kill(reservation.process_id, signal.SIGTERM)
                         logger.info(f"Killed process {reservation.process_id} for chat_id={chat_id}")
                         process_killed = True
                     except ProcessLookupError:
                         logger.warning(f"Process {reservation.process_id} not found")
-                    except Exception as e:
-                        logger.warning(f"Error killing process {reservation.process_id}: {e}")
+                    except OSError:
+                        logger.warning("reservation_stop_failed")
+                        return False
 
-            # 2. Check user session process_id as fallback
             session = self.storage.get_user_session(chat_id)
-            if session:
-                if not korail_id and session.credentials:
-                    korail_id = session.credentials.korail_id
-                if session.process_id and session.process_id != 9999999:
-                    try:
-                        os.kill(session.process_id, signal.SIGTERM)
-                        logger.info(f"Killed session process {session.process_id} for chat_id={chat_id}")
-                        process_killed = True
-                    except Exception:
-                        pass
-
-            # 3. Kill any remaining orphan processes for this chat_id in OS
-            self._kill_orphan_processes(chat_id)
+            # Never signal a process selected by partial chat-ID matches in ps output.
+            if session and not korail_id and session.credentials:
+                korail_id = session.credentials.korail_id
 
             # If nothing was running at all
             if not reservation and not process_killed:
                 logger.warning(f"No running reservation found for chat_id={chat_id}")
+                self.storage.clear_user_credentials(chat_id)
                 self.telegram.send_message(chat_id, "현재 진행 중인 여정이 없습니다.")
                 return False
 
@@ -195,25 +147,7 @@ class ReservationService:
             logger.error(f"Error cancelling reservation: {e}")
             return False
 
-    def _kill_orphan_processes(self, chat_id: int) -> None:
-        """Find and terminate any orphaned telebotBackProcess processes for this chat_id."""
-        try:
-            output = subprocess.check_output(['ps', '-eo', 'pid,args'], text=True)
-            for line in output.splitlines():
-                if 'telebotBackProcess' in line and str(chat_id) in line:
-                    parts = line.strip().split()
-                    if parts and parts[0].isdigit():
-                        orphan_pid = int(parts[0])
-                        if orphan_pid != os.getpid():
-                            try:
-                                os.kill(orphan_pid, signal.SIGKILL)
-                                logger.info(f"Terminated orphan process {orphan_pid} for chat_id={chat_id}")
-                            except Exception:
-                                pass
-        except Exception as e:
-            logger.debug(f"Orphan process search skipped/failed: {e}")
-            return False
-
+    @serialized
     def restart_reservation(
         self,
         chat_id: int,
@@ -239,45 +173,21 @@ class ReservationService:
                 return False
 
             username = session.credentials.korail_id
-            password = session.credentials.korail_pw
+            if self.storage.redis.exists(f"reservation-events:{chat_id}"):
+                return False
 
             # Kill existing process if running
-            if current_res and current_res.process_id != 9999999:
+            if current_res and owns_worker(current_res):
                 try:
                     os.kill(current_res.process_id, signal.SIGTERM)
                     logger.info(f"Killed old process {current_res.process_id} for chat_id={chat_id}")
                 except ProcessLookupError:
                     logger.warning(f"Process {current_res.process_id} already not found")
-                except Exception as e:
-                    logger.warning(f"Error killing process {current_res.process_id}: {e}")
+                except Exception:
+                    logger.warning("restart_stop_failed")
+                    return False
 
-            # Launch new background process (password hidden from CLI args for security)
-            arguments = [
-                username,
-                "__REDIS__",
-                search_params.dep_date,
-                search_params.src_locate,
-                search_params.dst_locate,
-                search_params.dep_time,
-                search_params.train_type,
-                search_params.special_option,
-                str(chat_id),
-                search_params.max_dep_time,
-                str(search_params.passenger_count),
-                search_params.seat_strategy
-            ]
-            cmd = ['python', '-m', 'telegramBot.telebotBackProcess'] + arguments
-            proc = subprocess.Popen(cmd)
-            logger.info(f"Restarted reservation process for chat_id={chat_id}, new pid={proc.pid}")
-
-            # Save updated running reservation
-            new_res = RunningReservation(
-                chat_id=chat_id,
-                process_id=proc.pid,
-                korail_id=username,
-                search_params=search_params
-            )
-            self.storage.save_running_reservation(new_res)
+            proc = launch(self.storage, chat_id, username, search_params)
 
             # Update user session
             session.in_progress = True
@@ -343,35 +253,29 @@ class ReservationService:
 
         for reservation in reservations:
             try:
-                # Kill process
-                if reservation.process_id != 9999999:
-                    os.kill(reservation.process_id, signal.SIGTERM)
-                    logger.info(f"Killed process {reservation.process_id}")
-
-                # Notify user
-                self.telegram.send_message(
-                    reservation.chat_id,
-                    "관리자에 의해 실행중이던 예약이 강제 종료됩니다. 꼬우면 관리자에게 연락하세요."
-                )
-
-                # Reset session
-                session = self.storage.get_user_session(reservation.chat_id)
-                if session:
-                    session.reset()
-                    self.storage.save_user_session(session)
-
-                # Clean up
-                self.storage.delete_running_reservation(reservation.chat_id)
-                count += 1
+                chat = reservation.chat_id
+                with self.storage.reservation_lock(chat):
+                    latest = self.storage.get_running_reservation(chat)
+                    if not latest or latest.job_id != reservation.job_id:
+                        continue
+                    if owns_worker(latest):
+                        os.kill(latest.process_id, signal.SIGTERM)
+                    session = self.storage.get_user_session(chat)
+                    if session:
+                        session.reset()
+                        self.storage.save_user_session(session)
+                    self.storage.set_current_seat_index(chat, None)
+                    self.storage.delete_running_reservation(chat)
+                    count += 1
+                self.telegram.send_message(chat, "관리자가 탐색을 중단했습니다. 이미 예약된 승차권은 공식 앱에서 확인해 주세요.")
 
             except Exception as e:
                 logger.error(f"Error cancelling reservation {reservation.chat_id}: {e}")
 
         # Notify admin
-        korail_ids = [r.korail_id for r in reservations]
         self.telegram.send_message(
             admin_chat_id,
-            f"총 {count}개의 진행중인 예약을 종료했습니다. 이용중이던 사용자 : {korail_ids}"
+            f"총 {count}개의 탐색 작업을 종료했습니다."
         )
 
         return count
@@ -383,9 +287,6 @@ class ReservationService:
         Returns:
             Number of stale reservations cleaned up
         """
-        if os.environ.get("PYTEST_CURRENT_TEST"):
-            return 0
-
         reservations = self.storage.get_all_running_reservations()
         count = 0
         for reservation in reservations:
@@ -394,21 +295,29 @@ class ReservationService:
             if pid and pid != 9999999:
                 try:
                     os.kill(pid, 0)
-                    is_alive = True
-                except (ProcessLookupError, PermissionError):
+                    is_alive = owns_worker(reservation)
+                except ProcessLookupError:
                     is_alive = False
+                except PermissionError:
+                    continue
 
             if not is_alive:
                 logger.info(
                     f"Cleaning up stale reservation for chat_id={reservation.chat_id}, "
                     f"pid={pid} is not running"
                 )
-                self.storage.delete_running_reservation(reservation.chat_id)
-                session = self.storage.get_user_session(reservation.chat_id)
-                if session and (session.last_action == UserProgress.FINDING_TICKET or session.in_progress):
-                    session.reset()
-                    self.storage.save_user_session(session)
-                count += 1
+                with self.storage.reservation_lock(reservation.chat_id, timeout=30, blocking_timeout=2):
+                    latest = self.storage.get_running_reservation(reservation.chat_id)
+                    if (not latest or latest.job_id != reservation.job_id or latest.process_id != pid
+                            or self.storage.redis.exists(f"reservation-events:{reservation.chat_id}")):
+                        continue
+                    self.storage.delete_running_reservation(reservation.chat_id)
+                    self.storage.set_current_seat_index(reservation.chat_id, None)
+                    session = self.storage.get_user_session(reservation.chat_id)
+                    if session:
+                        session.reset()
+                        self.storage.save_user_session(session)
+                    count += 1
 
         return count
 
@@ -460,7 +369,7 @@ class ReservationService:
         """Notify subscribers about reservation start."""
         subscribers = self.storage.get_all_subscribers()
         message = (
-            f"{username}의 {params.src_locate}에서 {params.dst_locate}로 "
+            f"{params.src_locate}에서 {params.dst_locate}로 "
             f"{params.dep_date}에 출발하는 열차 예약이 시작되었습니다."
         )
         self.telegram.send_to_multiple(subscribers, message)
@@ -468,5 +377,5 @@ class ReservationService:
     def _notify_subscribers_end(self, username: str) -> None:
         """Notify subscribers about reservation end."""
         subscribers = self.storage.get_all_subscribers()
-        message = f"{username}의 예약이 종료되었습니다."
+        message = "열차 탐색이 종료되었습니다."
         self.telegram.send_to_multiple(subscribers, message)

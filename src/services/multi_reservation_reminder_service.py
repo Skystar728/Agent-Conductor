@@ -8,6 +8,7 @@ from models import MultiReservationStatus, SingleReservationInfo, ReservationPay
 from storage.base import StorageInterface
 from services.telegram_service import TelegramService
 from services.trip_alerts import link_rows
+from services.payment_actions import confirmation
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -91,13 +92,11 @@ class MultiReservationReminderService:
         """
         try:
             while True:
-                # Get current status
-                status = self.storage.get_multi_reservation_status(chat_id)
-                if not status:
-                    logger.info(f"Status deleted, stopping reminders for chat_id={chat_id}")
-                    break
-
-                expired = self._update_expired_reservations(status)
+                with self.storage.reservation_lock(chat_id):
+                    status = self.storage.get_multi_reservation_status(chat_id)
+                    if not status:
+                        break
+                    expired = self._update_expired_reservations(status)
                 if expired and not status.manually_stopped:
                     self.telegram.send_message(chat_id, "결제 기한이 지난 좌석이 있습니다. 코레일+에서 발권 여부를 확인해 주세요.")
                 # Check if should show reminder
@@ -117,7 +116,8 @@ class MultiReservationReminderService:
 
                 # Generate and send reminder message
                 message = self._generate_reminder_message(status)
-                self.telegram.send_message(chat_id, message, reply_markup={"inline_keyboard": link_rows(confirm_payment=True)})
+                action = confirmation(chat_id, multi=status, index=self.storage.get_current_seat_index(chat_id))
+                self.telegram.send_message(chat_id, message, reply_markup={"inline_keyboard": link_rows(confirm_payment=action)})
 
                 # Wait before next reminder
                 urgent = status.get_most_urgent_reservation()

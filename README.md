@@ -18,7 +18,7 @@
 - **유연한 인원 구성**: 성인 1~9인, 연속 좌석 또는 1석씩 개별 좌석 확보 모드 지원
 - **백그라운드 지능형 좌석 탐색**: 백그라운드 워커가 빈자리를 실시간으로 감지하고 즉시 확보
 - **인플라이트(In-Flight) 자연어 여정 수정**: 탐색이 실행 중인 상태에서도 별도의 메뉴 조작 없이 채팅창에 일상 문장("시간대 19시로 바꿔줘", "2명으로 변경")으로 바로 말하면 실시간으로 조건을 갱신하고 새 세션으로 즉시 재시작
-- **비밀번호 즉시 파기 및 보안 강화**: 입력된 계정 비밀번호는 텔레그램 채팅창에서 즉시 삭제되며, 탐색 중 암호화되어 임시 유지된 후 결제 완료, 취소(`/cancel`), 또는 탐색 종료 즉시 영구 파기되어 저장소에 일절 보존되지 않습니다.
+- **인증정보 관리** — 비밀번호 메시지 삭제를 요청하며 메시지 원문은 웹훅 로그에서 제외합니다. 세션 비밀번호는 Redis에 Fernet으로 암호화하고, 인증정보가 포함된 세션의 만료 시간은 저장할 때마다 최대 1시간으로 제한합니다. 작업 종료와 취소 시 현재 세션을 정리합니다. Redis 백업이나 과거 로그까지 삭제하는 기능은 없습니다.
 - **결제 알림**은 결제 후 `결제완료`를 입력하면 종료됩니다. 단일 예약 알림 시간이 지나면 예약번호로 발권 여부를 확인합니다. 확인할 수 없으면 공식 앱에서 확인하도록 안내하며, 예약을 취소하거나 다시 탐색하지 않습니다.
 - **적응형 트래픽 보호 및 응답 무결성**: 요청 간격 무작위 지터, 429 쿨다운, 차단 감지 서킷 브레이커, 정기 점검 모드 감지 및 비표준 인코딩(모지바케) 자동 UTF-8 복구 훅 내장
 - **선택형 AI 오류 분석**: 예외 상황 발생 시 LLM을 통한 자동 상황 분석 및 자율 복구 정책 수립
@@ -63,6 +63,9 @@ cp .env.example .env
 
 ```env
 BOTTOKEN=your_messenger_token
+TELEGRAM_WEBHOOK_SECRET=
+ADMIN_PASSWORD=
+FLASK_DEBUG=False
 NGROK_AUTHTOKEN=your_ngrok_auth_token
 NGROK_DOMAIN=your-domain.ngrok-free.app
 
@@ -128,15 +131,16 @@ OpenAI 또는 OpenAI API 규격을 지원하는 서비스(Groq, Ollama, DeepSeek
 6. 웹 브라우저에서 `http://localhost:20128`에 접속하여 `admin`과 설정한 `INITIAL_PASSWORD`로 로그인합니다.
 7. 대시보드에서 원하는 Upstream Provider(OpenAI, Anthropic, Google, Ollama 등)를 연결하고 활성화된 모델명을 `.env`의 `OPENAI_MODEL`에 지정합니다.
 
-### 4. 웹훅 등록
+### 4. 인증 전환 및 운영 전 확인
 
-컨테이너 기동 후 아래 명령을 통해 웹훅을 연동합니다:
+1. 배포 전에 기존 탐색과 결제 대기가 끝났는지 확인하세요. 구버전 작업은 새 Redis 이벤트 형식을 사용할 수 없습니다.
+2. `openssl rand -hex 32`로 별도의 값을 생성해 `.env`의 `TELEGRAM_WEBHOOK_SECRET`에 설정하세요. 영문·숫자·밑줄·하이픈 32~256자만 허용합니다. 설정하지 않으면 앱이 시작되지 않습니다. 관리자 인증을 사용하려면 열차 계정과 별개의 `ADMIN_PASSWORD`도 설정하세요.
+3. [Telegram setWebhook](https://core.telegram.org/bots/api#setwebhook)으로 기존 HTTPS 주소의 `/telebot`에 동일한 `secret_token`을 등록하세요. 앱 교체와 등록을 같은 점검 시간에 진행하세요. 기존 업데이트를 삭제하지 마세요. 롤백 시 웹훅 설정도 이전 값으로 복원하세요.
+4. Telegram 업데이트는 Redis에 ID를 48시간 기록해 한 번만 접수합니다. 인증 불일치는 403, ID 누락은 400, Redis 접수 실패는 503입니다. 이미 접수한 업데이트는 처리 도중 장애가 발생해도 자동으로 재실행하지 않습니다.
 
-```bash
-docker compose exec app python -c 'import os, requests; t=os.environ["BOTTOKEN"]; d=os.environ["NGROK_DOMAIN"]; print(requests.post(f"https://api.telegram.org/bot{t}/setWebhook", data={"url": f"https://{d}/telebot"}, timeout=10).json())'
-```
+예약 결과는 공개 HTTP 경로를 통하지 않습니다. 내부 GET 콜백과 공개 결제 조회 경로는 제거했습니다. Redis에 저장한 암호화된 결과를 순서대로 처리하며 발송이 실패하면 최초 시도 포함 최대 6회까지 알림만 전송합니다. 최종 실패 건은 `undelivered:*`에 24시간 보관합니다. 발송 성공 직후 프로세스가 중단되면 알림이 중복 도착할 수 있습니다. 일별 처리 통계는 한국 날짜 기준 `operations:YYYYMMDD`에 14일간 보관합니다.
 
-웹훅 등록 응답으로 `{"ok": true, ...}`가 출력되면 연동이 완료된 것입니다.
+결제 버튼은 해당 대화와 예약·좌석 상태에만 유효합니다. 과거 버튼은 새 예약을 확인하지 않습니다. 현재 버튼은 `/status`에서 다시 받을 수 있습니다. 사용자 확인만으로 발권 완료가 되지 않습니다.
 
 ---
 
@@ -174,6 +178,7 @@ Agent-Conductor는 과도한 부하를 유발하지 않도록 다양한 보호 �
 |---|---|
 | **정상 조회** | `3.5~5.5초` 범위의 무작위 지터(Jitter)를 적용하여 고정 주기로 인한 탐지 패턴을 완화합니다. *(패턴 완화 시도이며 원천 차단 방지를 보장하지는 않으므로 과도한 요청은 자제해야 합니다)* |
 | **일시적 트래픽 혼잡 (429)** | `10초` 쿨다운 후 안전하게 재시도 |
+| **대기열 응답 누락·오류·시간 초과** | 승인을 확인할 수 없으면 해당 작업을 중단합니다. |
 | **접근 거부 (403 또는 -2000)** | 첫 거부에서 해당 작업 종료 및 사용자 알림. 자동 재로그인과 재탐색 없음 |
 | **중복 예약 또는 예약 응답 유실** | 다음 열차 예약을 중단합니다. 공식 예약 내역과 발권 승차권을 확인하세요. 이미 확보한 좌석의 알림은 유지됩니다. |
 | **결제 확인** | ‘결제완료’는 사용자 확인으로 기록됩니다. 발권 목록에서 예약번호가 일치해야 발권 확인으로 표시됩니다. ‘결제 중단’ 입력은 예약이나 알림을 취소하지 않습니다. |
@@ -200,29 +205,15 @@ Agent-Conductor는 과도한 부하를 유발하지 않도록 다양한 보호 �
 
 ## 🧪 테스트 및 품질 검증
 
-본 프로젝트는 단위, 통합, E2E를 아우르는 200여 개의 테스트 스위트를 포함하고 있습니다:
+저장소 루트에서 아래 명령을 실행합니다. 테스트는 새 Redis와 전용 네트워크를 사용하고 `src`와 `tests`만 읽기 전용으로 연결합니다. 운영 컨테이너 안에서 테스트를 실행하지 마세요.
 
-```bash
-# 단위 테스트 실행 (149개 전수 통과, 외부망 불필요)
-docker compose exec app pytest tests/unit -q
-# 또는
-make test-unit
-
-# 통합 테스트 실행 (Redis 및 웹훅 연동 검증)
-docker compose exec app pytest tests/integration -q
-# 또는
-make test-integration
-
-# 종단간(E2E) 시나리오 테스트 실행
-docker compose exec app pytest tests/e2e -q
-# 또는
-make test-e2e
-
-# 전체 테스트 스위트 일괄 실행
-docker compose exec app pytest -q
-# 또는
-make test
+```sh
+docker build -t agent-conductor:test .
+TEST_IMAGE=agent-conductor:test sh tests/run_isolated.sh
 ```
+
+GitHub Actions에서 PR과 main·master 푸시 시 동일한 격리 테스트를 실행합니다. 배포 작업은 기존 master 푸시 또는 수동 실행에 한정하며 테스트 통과 후에만 시작합니다.
+
 
 ---
 

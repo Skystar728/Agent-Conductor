@@ -4,6 +4,8 @@ Integration tests for Telegram webhook handler.
 Tests webhook handling with realistic Telegram payloads.
 """
 import pytest
+from services.payment_actions import active_action
+from services.reservation_events import ReservationEvents
 from unittest.mock import Mock, patch
 from freezegun import freeze_time
 
@@ -17,6 +19,11 @@ from flask_restful import Api
 
 class TestTelegramWebhook:
     """Test Telegram webhook handling."""
+
+    def apply_event(self, data):
+        events = ReservationEvents(self.storage, self.telegram, self.payment_reminder, Mock())
+        markup = events.apply(data)
+        self.telegram.send_message(int(data["chatId"]), data["msg"], reply_markup=markup)
 
     def setup_method(self):
         """Set up test fixtures."""
@@ -148,7 +155,7 @@ class TestTelegramWebhook:
         self.payment_reminder.confirm_payment.assert_not_called()
         assert self.storage.get_payment_status(7).reminder_active
         rows = self.telegram.send_message.call_args.kwargs["reply_markup"]["inline_keyboard"]
-        assert rows[0][0]["callback_data"] == "PAYMENT_CONFIRMED"
+        assert rows[0][0]["callback_data"] == active_action(self.storage, 7)
 
     def test_payment_confirm_inline_button_confirms_payment(self):
         chat_id = 12345
@@ -157,7 +164,7 @@ class TestTelegramWebhook:
             "callback_query": {
                 "id": "cb-pay-1",
                 "message": {"chat": {"id": chat_id}},
-                "data": "PAYMENT_CONFIRMED",
+                "data": active_action(self.storage, chat_id),
             }
         }
         response = self.client.post("/telebot", json=payload)
@@ -185,11 +192,11 @@ class TestTelegramWebhook:
         service = PaymentReminderService(self.storage, self.telegram)
         self.payment_reminder.start_reminders.side_effect = service.start_reminders
         with patch("services.payment_reminder_service.threading.Thread") as thread:
-            self.client.get("/telebot", query_string={
+            self.apply_event({
                 "chatId": "7", "msg": "예약 성공", "status": "0", "reservationId": "00123", "buyLimitDate": "20261231", "buyLimitTime": "235900",
             })
             rows = self.telegram.send_message.call_args.kwargs["reply_markup"]["inline_keyboard"]
-            assert rows[0][0] == {"text": "✅ 결제완료", "callback_data": "PAYMENT_CONFIRMED"}
+            assert rows[0][0] == {"text": "✅ 결제완료", "callback_data": active_action(self.storage, 7)}
             status = self.storage.get_payment_status(7)
             assert status.reservation_id == "00123"
             assert status.deadline.isoformat() == "2026-12-31T23:59:00+09:00"
@@ -290,8 +297,8 @@ class TestTelegramWebhook:
         updated_session = self.storage.get_user_session(chat_id)
         assert updated_session.last_action == UserProgress.START_ACCEPTED
 
-    def test_webhook_get_callback_success(self):
-        """Test GET callback for successful reservation."""
+    def test_worker_event_success(self):
+        """Test worker event for successful reservation."""
         chat_id = 12345
 
         # Create session
@@ -307,9 +314,7 @@ class TestTelegramWebhook:
         )
         self.storage.save_user_session(session)
 
-        response = self.client.get(
-            '/telebot',
-            query_string={
+        self.apply_event({
                 'chatId': str(chat_id),
                 'msg': '예약 성공!',
                 'status': '0',
@@ -319,7 +324,6 @@ class TestTelegramWebhook:
             }
         )
 
-        assert response.status_code == 200
 
         # Check message sent
         self.telegram.send_message.assert_called()
@@ -331,31 +335,26 @@ class TestTelegramWebhook:
         updated_session = self.storage.get_user_session(chat_id)
         assert updated_session.in_progress is False
 
-    def test_webhook_get_callback_failure(self):
-        """Test GET callback for failed reservation."""
+    def test_worker_event_failure(self):
+        """Test worker event for failed reservation."""
         chat_id = 12345
 
-        response = self.client.get(
-            '/telebot',
-            query_string={
+        self.apply_event({
                 'chatId': str(chat_id),
                 'msg': '예약 실패',
                 'status': '1'
             }
         )
 
-        assert response.status_code == 200
 
         # Check message sent
         self.telegram.send_message.assert_called_once()
 
-    def test_webhook_get_callback_partial_random(self):
-        """Test GET callback for partial random seating."""
+    def test_worker_event_partial_random(self):
+        """Test worker event for partial random seating."""
         chat_id = 12345
 
-        response = self.client.get(
-            '/telebot',
-            query_string={
+        self.apply_event({
                 'chatId': str(chat_id),
                 'msg': '1번째 좌석 예약 완료',
                 'status': '2',
@@ -365,7 +364,6 @@ class TestTelegramWebhook:
             }
         )
 
-        assert response.status_code == 200
 
         # Check message sent
         self.telegram.send_message.assert_called_once()
@@ -373,17 +371,9 @@ class TestTelegramWebhook:
         # Payment reminders should NOT start yet (partial)
         self.payment_reminder.start_reminders.assert_not_called()
 
-    def test_webhook_get_callback_missing_params(self):
-        """Test GET callback with missing parameters."""
-        response = self.client.get(
-            '/telebot',
-            query_string={
-                'chatId': '12345'
-                # Missing msg and status
-            }
-        )
-
-        assert response.status_code == 200  # Still returns OK
+    def test_public_callback_removed(self):
+        assert self.client.get("/telebot").status_code == 405
+        self.telegram.send_message.assert_not_called()
 
     def test_webhook_post_admin_password_waiting(self):
         """Test webhook handles admin password input."""

@@ -18,6 +18,7 @@ src_dir = os.path.dirname(script_dir)
 sys.path.insert(0, src_dir)
 
 from config.settings import settings
+from telegramBot.reservation_messages import partial_message, final_message
 from models.deadlines import reservation_deadline, deadline_text, now_kst, seconds_left
 from storage.redis import RedisStorage
 from services.trip_alerts import TripAlerts, reservation_schedule
@@ -74,6 +75,13 @@ class BackgroundReservationProcess:
         self.train.error_listener = self._on_korail_error
         self.train.maintenance_listener = self._on_maintenance
 
+        job = os.environ.get("RESERVATION_JOB_ID")
+        if job:
+            with self.storage.reservation_lock(self.chat_id, blocking_timeout=90):
+                running = self.storage.get_running_reservation(self.chat_id)
+                if not running or running.job_id != job or running.process_id != os.getpid():
+                    raise SystemExit("Worker no longer owns reservation")
+
         # Stage 2 Security: If password was hidden with __REDIS__, load securely from storage
         if not self.password or self.password == "__REDIS__":
             session = self.storage.get_user_session(int(self.chat_id))
@@ -81,9 +89,11 @@ class BackgroundReservationProcess:
                 self.password = session.credentials.korail_pw
                 if not self.username or self.username == "__REDIS__":
                     self.username = session.credentials.korail_id
-                logger.info(f"Loaded Korail credentials securely from Redis for user {self.username}")
+                logger.info("worker_credentials_loaded")
             else:
-                logger.error(f"Failed to load Korail credentials from Redis for chat_id={self.chat_id}")
+                logger.error("worker_credentials_missing")
+                self._send_callback("로그인 정보가 만료되어 탐색을 종료했습니다. /start 로 다시 시작해 주세요.", status=3)
+                raise SystemExit(1)
 
         logger.info(f"Redis storage connected: {settings.REDIS_HOST}:{settings.REDIS_PORT}")
 
@@ -92,21 +102,7 @@ class BackgroundReservationProcess:
             LoggerFactory.set_log_level("DEBUG")
             logger.info("Debug mode restored from Redis - log level set to DEBUG")
 
-        logger.info(f"========================================")
-        logger.info(f"Background Process Initialized")
-        logger.info(f"========================================")
-        logger.info(f"  chat_id: {self.chat_id}")
-        logger.info(f"  username: {self.username}")
-        logger.info(f"  dep_date: '{self.dep_date}'")
-        logger.info(f"  src_locate: '{self.src_locate}'")
-        logger.info(f"  dst_locate: '{self.dst_locate}'")
-        logger.info(f"  dep_time: '{self.dep_time}'")
-        logger.info(f"  max_dep_time: '{self.max_dep_time}'")
-        logger.info(f"  train_type_str: '{self.train_type_str}' -> {self.train_type}")
-        logger.info(f"  special_info_str: '{self.special_info_str}' -> {self.reserve_option}")
-        logger.info(f"  passenger_count: {self.passenger_count}")
-        logger.info(f"  seat_strategy: '{self.seat_strategy}'")
-        logger.info(f"========================================")
+        logger.info("reservation_worker_initialized")
 
     def _parse_train_type(self, train_type_str: str) -> TrainType:
         """Parse train type from string."""
@@ -188,7 +184,7 @@ class BackgroundReservationProcess:
 
 철도 서버와 통신 중 오류가 발생했습니다.
 
-오류 내용: {str(e)}
+오류 유형: {type(e).__name__}
 
 💡 조치 방법:
 1. 인터넷 연결을 확인하세요
@@ -206,7 +202,7 @@ class BackgroundReservationProcess:
 
 입력하신 정보에 문제가 있습니다.
 
-오류 내용: {str(e)}
+오류 유형: {type(e).__name__}
 
 💡 조치 방법:
 1. 역 이름을 확인하세요 (예: 서울, 부산)
@@ -223,7 +219,7 @@ class BackgroundReservationProcess:
 ❌ 예약 검색 중 예상치 못한 오류
 
 오류 유형: {type(e).__name__}
-오류 내용: {str(e)}
+오류 유형: {type(e).__name__}
 
 💡 조치 방법:
 1. /cancel 후 다시 시도하세요
@@ -235,7 +231,7 @@ class BackgroundReservationProcess:
                 return
 
             if reservation:
-                logger.info(f"Reservation successful: {reservation}")
+                logger.info("reservation_received")
 
                 # Check if this is a random allocation with multiple reservations
                 is_random = hasattr(reservation, '_is_random_allocation') and reservation._is_random_allocation
@@ -343,7 +339,7 @@ class BackgroundReservationProcess:
 
             # Build detailed error message
             error_type = type(e).__name__
-            error_msg = str(e)
+            error_msg = "공식 앱에서 처리 결과를 확인해 주세요."
 
             message = f"""
 ❌ 예약 프로세스 오류 발생
@@ -370,6 +366,10 @@ class BackgroundReservationProcess:
         logger.info("Reservation process ended")
 
     def _update_multi_reservation_status(self, seat_index: int, reservation, total_seats: int) -> None:
+        with self.storage.reservation_lock(self.chat_id):
+            BackgroundReservationProcess._store_seat(self, seat_index, reservation, total_seats)
+
+    def _store_seat(self, seat_index: int, reservation, total_seats: int) -> None:
         """
         Create or update MultiReservationStatus for tracking individual seat payment.
 
@@ -418,12 +418,16 @@ class BackgroundReservationProcess:
 
             # Save to storage
             self.storage.save_multi_reservation_status(multi_status)
+            if seat_index < total_seats - 1 and seconds_left(expires_at):
+                self.storage.set_current_seat_index(self.chat_id, seat_index, deadline=expires_at)
             logger.info(
                 f"Updated MultiReservationStatus: {len(multi_status.reservations)}/{total_seats} seats"
             )
 
         except Exception as e:
-            logger.error(f"Failed to update MultiReservationStatus: {e}", exc_info=True)
+            logger.error("seat_state_failed error=%s", type(e).__name__)
+            self._send_callback("좌석 상태 저장 실패로 중단했습니다. 공식 앱에서 예약을 확인해 주세요.", status=3)
+            raise SystemExit(1)
 
     def _create_multi_reservation_status(self, all_reservations: list, total_seats: int) -> None:
         """
@@ -489,7 +493,7 @@ class BackgroundReservationProcess:
             seat_strategy: Seat allocation strategy used
         """
         try:
-            callback_url = f"{settings.CALLBACK_BASE_URL}/telebot"
+            from services.reservation_events import enqueue
             params = {
                 "chatId": self.chat_id,
                 "msg": message,
@@ -512,23 +516,12 @@ class BackgroundReservationProcess:
                 params["buyLimitTime"] = deadline.strftime("%H%M%S")
             if reservation_id:
                 params["reservationId"] = str(reservation_id)
-            session = requests.session()
-            response = session.get(callback_url, params=params, verify=False, timeout=10)
-
-            if response.status_code == 200:
-                logger.debug(f"Callback sent successfully: status={status}, is_multi={is_multi}")
-            else:
-                logger.warning(
-                    f"Callback returned non-200 status: {response.status_code}, "
-                    f"response={response.text[:200]}"
-                )
-
-        except requests.exceptions.Timeout:
-            logger.error(f"Callback timeout - main app may be down or slow")
-        except requests.exceptions.ConnectionError as e:
-            logger.error(f"Failed to connect to main app for callback: {e}")
-        except Exception as e:
-            logger.error(f"Unexpected error sending callback: {e}", exc_info=True)
+            enqueue(self.storage, os.environ.get("RESERVATION_JOB_ID"), params)
+        except Exception as error:
+            logger.error("reservation_event_failed error=%s", type(error).__name__)
+            # Never retry a booking when its result cannot be recorded.
+            self.telegram.send_message(int(self.chat_id), "예약 상태를 저장하지 못해 탐색을 종료했습니다. 공식 예약·발권 내역을 확인해 주세요.")
+            raise SystemExit(1)
 
     def _run_random_reservation(self):
         """
@@ -557,7 +550,7 @@ class BackgroundReservationProcess:
                 error_msg = f"""
 ❌ {seat_index + 1}번째 좌석 예약 실패
 
-오류: {str(e)}
+오류 유형: {type(e).__name__}
 
 💡 /cancel 후 다시 시도하세요.
 """
@@ -591,13 +584,8 @@ class BackgroundReservationProcess:
             # NOTE: Don't start reminder service here (subprocess doesn't share memory with main app)
             # Reminder will be started by main app when it receives the callback (status=2)
 
-            # NOW set current seat index for payment waiting
-            # This prevents "결제 대기중" message before reservation succeeds
-            if seat_index < total_seats - 1 and seconds_left(deadline):
-                self.storage.set_current_seat_index(self.chat_id, seat_index, deadline=deadline)
-
             # Send notification to user
-            message = self._build_partial_reservation_message(
+            message = partial_message(
                 seat_index,
                 total_seats,
                 reservation
@@ -618,7 +606,6 @@ class BackgroundReservationProcess:
                 self.storage.set_current_seat_index(self.chat_id, None)
 
                 if payment_confirmed and seconds_left(deadline):
-                    self.multi_reminder.mark_seat_paid(int(self.chat_id), seat_index + 1)
                     logger.info(f"✅ Payment confirmed for seat {seat_index + 1}")
                     # Confirmation message already sent immediately to user by webhook handler
                 else:
@@ -637,7 +624,7 @@ class BackgroundReservationProcess:
         self.storage.set_current_seat_index(self.chat_id, None)  # Clear index
         all_reservations = self.storage.get_partial_reservations(self.chat_id)
 
-        final_message = self._build_final_random_message(all_reservations, total_seats)
+        final_message = final_message(all_reservations, total_seats)
         self._send_callback(final_message, status=0, seat_strategy=self.seat_strategy)  # status=0: complete success
 
         logger.info(f"🎉 All {total_seats} seats reserved successfully!")
@@ -720,72 +707,13 @@ class BackgroundReservationProcess:
                     return None
                 if reservation:
                     logger.info(f"✅ Seat {seat_index + 1} reserved after {attempts} search attempts!")
-                    logger.info(f"🎉 Successfully reserved: {reservation}")
+                    logger.info("reservation_received")
                     return reservation
                 else:
                     logger.info(f"  ❌ Train {idx} failed (sold out or unavailable)")
 
             # All trains in this search failed
             time.sleep(self.korail.get_sleep_interval())
-
-    def _build_partial_reservation_message(self, seat_index: int, total_seats: int, reservation) -> str:
-        """Build message for partial reservation success."""
-        extra_info = []
-        if hasattr(reservation, 'rsv_id') and reservation.rsv_id:
-            extra_info.append(f"🎫 예약번호: {reservation.rsv_id}")
-        if hasattr(reservation, 'price') and reservation.price:
-            extra_info.append(f"💰 결제금액: {reservation.price:,}원")
-        extra_str = ("\n" + "\n".join(extra_info)) if extra_info else ""
-
-        return f"""
-🎉 {seat_index + 1}/{total_seats}번째 좌석 예약 성공!
-
-━━━━━━━━━━━━━━━━━━━━
-{reservation}{extra_str}
-━━━━━━━━━━━━━━━━━━━━
-
-⏰ {deadline_text(reservation_deadline(reservation))}
-
-📱 [가장 빠른 방법] 스마트폰 공식 승차권 앱
-   1. 스마트폰 앱 실행 (자동 로그인)
-   2. 하단 [승차권 확인] 또는 [장바구니] 터치
-   3. [결제하기] 진행
-
-🌐 [웹 브라우저 결제]
-   🔗 바로가기: {settings.TRAIN_PAYMENT_URL}
-
-💡 결제 후 아래 [✅ 결제완료] 버튼을 눌러 주세요. 다음 좌석은 확인 후에만 탐색합니다.
-"""
-
-    def _build_final_random_message(self, all_reservations: list, total_seats: int) -> str:
-        """Build final message for all random reservations complete."""
-        reservation_details = "\n".join([
-            f"좌석 {i+1}: {r.get('train_info', 'N/A')} · {r.get('deadline_text', '기한 확인 필요')}"
-            for i, r in enumerate(all_reservations)
-        ])
-
-        return f"""
-🎉🎉 모든 좌석 예약 완료! 🎉🎉
-
-총 {total_seats}명의 좌석이 개별적으로 예약되었습니다.
-(랜덤 배치: 좌석이 떨어져 있을 수 있습니다)
-
-━━━━━━━━━━━━━━━━━━━━
-{reservation_details}
-━━━━━━━━━━━━━━━━━━━━
-
-⚠️ 중요 안내:
-• 코레일+에서 좌석별 결제 기한과 발권 내역을 확인해 주세요.
-
-📱 [가장 빠른 방법] 스마트폰 공식 승차권 앱
-   1. 스마트폰 앱 실행 ➡️ 하단 [승차권 확인/장바구니]
-   2. 각 좌석 [결제하기] 진행
-
-🌐 [웹 브라우저 결제]
-   🔗 바로가기: {settings.TRAIN_PAYMENT_URL}
-
-✅ 축하합니다! 🎊
-"""
 
     def _notify_reservation_review(self, error):
         reason = ("동일한 열차의 기존 예약이 있습니다." if isinstance(error, DuplicateReservationError)

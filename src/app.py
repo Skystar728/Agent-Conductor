@@ -5,7 +5,6 @@ import os
 import sys
 from flask import Flask
 from flask_restful import Api
-from flask_cors import CORS
 
 from config.settings import settings
 from storage.redis import RedisStorage
@@ -18,7 +17,9 @@ from services import (
     PaymentReminderService,
     AIAgentService,
 )
-from api import TelegramWebhook, PaymentCheckAPI
+from api import TelegramWebhook
+from api.webhook_guard import protect_webhook
+from services.reservation_events import ReservationEvents
 from utils.logger import get_logger, LoggerFactory
 
 # Configure logging
@@ -36,7 +37,7 @@ sys.setrecursionlimit(settings.RECURSION_LIMIT)
 
 # Create Flask application
 application = Flask(__name__)
-CORS(application)
+application.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
 api = Api(application)
 
 # Initialize storage (Redis)
@@ -50,6 +51,8 @@ except Exception as e:
     logger.error(f"❌ Failed to initialize Redis storage: {e}")
     logger.error("Please ensure Redis is running and accessible")
     sys.exit(1)
+
+protect_webhook(application, storage, settings.TELEGRAM_WEBHOOK_SECRET)
 
 # Initialize services
 telegram_service = TelegramService(settings.TELEGRAM_BOT_TOKEN)
@@ -76,14 +79,6 @@ api.add_resource(
     }
 )
 
-api.add_resource(
-    PaymentCheckAPI,
-    '/check_payment',
-    resource_class_kwargs={
-        'storage': storage
-    }
-)
-
 logger.info("="*60)
 logger.info("Agent-Conductor: Autonomous Rail Journey Orchestrator")
 logger.info("="*60)
@@ -105,6 +100,8 @@ if __name__ == '__main__':
         TripAlerts(storage, telegram_service).start()
         payment_reminder_service.restore_reminders()
         multi_reminders = MultiReservationReminderService(storage, telegram_service)
+        ReservationEvents(storage, telegram_service, payment_reminder_service, multi_reminders,
+                          cleanup=reservation_service.cleanup_stale_reservations).start()
         for status in storage.get_all_multi_reservation_statuses():
             if not status.manually_stopped:
                 multi_reminders.start_reminders(status.chat_id)

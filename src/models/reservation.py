@@ -60,10 +60,12 @@ class RunningReservation:
         train_id: str = "",
         search_params: Optional[TrainSearchParams] = None,
         started_at: Optional[datetime] = None,
-        korail_id: Optional[str] = None
+        korail_id: Optional[str] = None,
+        job_id: Optional[str] = None
     ):
         self.chat_id = chat_id
         self.process_id = process_id
+        self.job_id = job_id
         self.train_id = train_id or korail_id or ""
         self.search_params = search_params
         self.started_at = started_at or datetime.now()

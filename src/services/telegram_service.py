@@ -52,8 +52,25 @@ class TelegramService:
             logger.info(f"Message sent to chat_id={chat_id}")
             return True
         except Exception as e:
-            logger.error(f"Failed to send message to chat_id={chat_id}: {e}")
+            logger.error("telegram_send_failed error=%s", type(e).__name__)
             return False
+
+    def remove_payment_button(self, chat_id: int, message: dict, action: str) -> None:
+        """Remove the tapped action while preserving links and unrelated controls."""
+        rows = (message.get("reply_markup") or {}).get("inline_keyboard", [])
+        if not message.get("message_id") or not rows:
+            return
+        remaining = [[b for b in row if b.get("callback_data") != action] for row in rows]
+        if remaining == rows:
+            return
+        try:
+            response = self.session.post(f"{self.base_url}/editMessageReplyMarkup", json={
+                "chat_id": chat_id, "message_id": message["message_id"],
+                "reply_markup": {"inline_keyboard": [row for row in remaining if row]},
+            }, timeout=5)
+            response.raise_for_status()
+        except requests.RequestException as error:
+            logger.warning("payment_button_edit_failed error=%s", type(error).__name__)
 
     def answer_callback_query(self, callback_query_id: str, text: Optional[str] = None, show_alert: bool = False) -> bool:
         """
@@ -78,7 +95,7 @@ class TelegramService:
             response.raise_for_status()
             return True
         except Exception as e:
-            logger.error(f"Failed to answer callback query {callback_query_id}: {e}")
+            logger.error(f"Failed to answer callback query {callback_query_id}: {type(e).__name__}")
             return False
 
     def delete_message(self, chat_id: int, message_id: int) -> bool:
@@ -100,7 +117,7 @@ class TelegramService:
             logger.debug(f"Deleted message {message_id} in chat_id={chat_id}")
             return True
         except Exception as e:
-            logger.warning(f"Failed to delete message {message_id} in chat_id={chat_id}: {e}")
+            logger.warning(f"Failed to delete message {message_id} in chat_id={chat_id}: {type(e).__name__}")
             return False
 
     def setup_bot_commands(self) -> bool:
@@ -129,11 +146,11 @@ class TelegramService:
                 menu_btn_url = f"{self.base_url}/setChatMenuButton"
                 self.session.post(menu_btn_url, json={"menu_button": {"type": "commands"}}, timeout=5)
             except Exception as e:
-                logger.debug(f"Optional setChatMenuButton error (ignored): {e}")
+                logger.debug(f"Optional setChatMenuButton error (ignored): {type(e).__name__}")
 
             return True
         except Exception as e:
-            logger.error(f"Failed to register bot commands: {e}")
+            logger.error(f"Failed to register bot commands: {type(e).__name__}")
             return False
 
     @staticmethod

@@ -16,6 +16,7 @@ class Settings:
     """Application settings loaded from environment variables."""
 
     # Telegram Bot Configuration
+    TELEGRAM_WEBHOOK_SECRET = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "")
     TELEGRAM_BOT_TOKEN: str = os.environ.get('BOTTOKEN', '')
     TELEGRAM_API_BASE_URL: str = "https://api.telegram.org/bot{token}"
 
@@ -89,10 +90,7 @@ class Settings:
     # Flask Configuration
     FLASK_HOST: str = os.environ.get('FLASK_HOST', '0.0.0.0')
     FLASK_PORT: int = int(os.environ.get('FLASK_PORT', '8080'))
-    FLASK_DEBUG: bool = os.environ.get('FLASK_DEBUG', 'True').lower() in ('true', '1', 'yes')
-
-    # Application Callback URLs (internal)
-    CALLBACK_BASE_URL: str = f"http://127.0.0.1:{FLASK_PORT}"
+    FLASK_DEBUG: bool = os.environ.get('FLASK_DEBUG', 'False').lower() in ('true', '1', 'yes')
 
     # Logging Configuration
     LOG_LEVEL: str = os.environ.get('LOG_LEVEL', 'INFO')
@@ -102,8 +100,8 @@ class Settings:
     ADMIN_MAGIC_STRING: str = os.environ.get('ADMIN_MAGIC_STRING', "마스터로그인")
 
     # Admin Command Authentication
-    # Uses USERPW environment variable (same as Korail admin password)
-    ADMIN_PASSWORD: Optional[str] = os.environ.get('USERPW')
+    # Keep bot administration separate from the rail account password.
+    ADMIN_PASSWORD: Optional[str] = os.environ.get('ADMIN_PASSWORD')
 
     # Process Management
     RECURSION_LIMIT: int = 10**7

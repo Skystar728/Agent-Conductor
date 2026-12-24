@@ -23,15 +23,7 @@ class TestReservationService:
 
     def teardown_method(self):
         """Clean up after each test."""
-        # Clean up any running processes
-        all_reservations = self.storage.get_all_running_reservations()
-        for reservation in all_reservations:
-            try:
-                import os
-                import signal
-                os.kill(reservation.process_id, signal.SIGTERM)
-            except:
-                pass
+        # Mock PIDs do not belong to the test process.
         self.storage.redis.flushdb()
 
     @patch('subprocess.Popen')
@@ -154,7 +146,7 @@ class TestReservationService:
         )
 
         # Now cancel it
-        with patch('os.kill') as mock_kill:
+        with patch('os.kill') as mock_kill, patch('services.reservation_service.owns_worker', return_value=True):
             self.service.cancel_reservation(chat_id)
 
             # Should have killed the process
@@ -209,7 +201,9 @@ class TestReservationService:
         )
         self.storage.save_running_reservation(reservation)
 
-        status = self.service.get_status(chat_id)
+        with patch("os.kill") as check, patch("services.reservation_service.owns_worker", return_value=True):
+            status = self.service.get_status(chat_id)
+            check.assert_any_call(12345, 0)
 
         assert "서울" in status
         assert "부산" in status
@@ -244,7 +238,7 @@ class TestReservationService:
         self.service.start_reservation_process(22222, "010-2222-2222", "pass2", search_params)
 
         # Cancel all
-        with patch('os.kill') as mock_kill:
+        with patch('os.kill') as mock_kill, patch('services.reservation_service.owns_worker', return_value=True):
             count = self.service.cancel_all_reservations(99999)
 
             assert count == 2

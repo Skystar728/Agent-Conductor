@@ -108,7 +108,7 @@ class TestWebhookSecurity(unittest.TestCase):
         self.mock_telegram.delete_message.assert_not_called()
 
         # Regular message should be logged normally
-        mock_logger.info.assert_any_call(f"Received message from chat_id={chat_id}: {normal_text}")
+        self.assertNotIn(normal_text, str(mock_logger.info.call_args_list))
 
 
 if __name__ == '__main__':

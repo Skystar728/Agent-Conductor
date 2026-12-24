@@ -9,6 +9,10 @@ class StorageInterface(ABC):
     """Abstract interface for application state storage."""
 
     # User Session Management
+    def reservation_lock(self, chat_id, timeout=60, blocking_timeout=5):
+        """Serialize state changes for a chat across workers and webhooks."""
+        raise NotImplementedError
+
     @abstractmethod
     def get_user_session(self, chat_id: int) -> Optional[UserSession]:
         """Get user session by chat ID."""

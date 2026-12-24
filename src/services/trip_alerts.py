@@ -8,6 +8,7 @@ import threading
 import time
 
 from config.settings import settings
+from services.payment_actions import payment_rows
 from models.deadlines import KST, now_kst, parse_deadline
 from utils.logger import get_logger
 
@@ -22,16 +23,10 @@ HELP = """예정 시각 기준 · 한국 시각 · 실시간 지연 미반영
 /trip cancel 설정번호 · 일정 삭제"""
 
 
-PAYMENT_CONFIRM_CALLBACK = "PAYMENT_CONFIRMED"
-PAYMENT_CONFIRM_ROW = [{"text": "✅ 결제완료", "callback_data": PAYMENT_CONFIRM_CALLBACK}]
-
-
-def link_rows(text=None, confirm_payment=False):
+def link_rows(text=None, confirm_payment=None):
     bridge_url = os.getenv("KORAIL_APP_BRIDGE_URL", "").strip()
     host = os.getenv("NGROK_DOMAIN", "").strip().removeprefix("https://").rstrip("/")
-    rows = []
-    if confirm_payment:
-        rows.append(list(PAYMENT_CONFIRM_ROW))
+    rows = payment_rows(confirm_payment)
     if re.fullmatch(r"https://[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[A-Za-z0-9._/-]*)?", bridge_url):
         rows.append([{"text": "📱 코레일+ 열기", "url": bridge_url}])
     elif re.fullmatch(r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}", host):

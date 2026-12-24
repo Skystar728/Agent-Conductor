@@ -25,7 +25,9 @@ class CryptoUtil:
             raw_key = getattr(settings, 'ENCRYPTION_KEY', None)
             if not raw_key:
                 # Derive stable 32-byte key from TELEGRAM_BOT_TOKEN
-                secret = settings.TELEGRAM_BOT_TOKEN or "agent_conductor_default_master_key_2026"
+                secret = settings.TELEGRAM_BOT_TOKEN
+                if not secret:
+                    raise ValueError("Encryption key unavailable")
                 raw_key = base64.urlsafe_b64encode(hashlib.sha256(secret.encode()).digest())
             elif isinstance(raw_key, str):
                 raw_key = raw_key.encode()
@@ -48,14 +50,13 @@ class CryptoUtil:
         try:
             return cls._get_fernet().encrypt(plaintext.encode()).decode()
         except Exception as e:
-            logger.error(f"Encryption failed: {e}")
-            return plaintext
+            raise ValueError("Cannot persist sensitive data") from e
 
     @classmethod
     def decrypt(cls, ciphertext: str) -> str:
         """
         Decrypt base64 ciphertext string back to plaintext.
-        Maintains full backward compatibility with unencrypted legacy strings.
+        Unencrypted or corrupted values require renewed login.
 
         Args:
             ciphertext: Encrypted Fernet token or legacy plaintext
@@ -67,9 +68,9 @@ class CryptoUtil:
             return ""
         # Fernet tokens start with 'gAAAAA'
         if not ciphertext.startswith("gAAAAA"):
-            return ciphertext
+            return ""
         try:
             return cls._get_fernet().decrypt(ciphertext.encode()).decode()
-        except (InvalidToken, Exception) as e:
-            logger.warning(f"Decryption failed, returning as-is: {e}")
-            return ciphertext
+        except InvalidToken:
+            logger.warning("Invalid stored credential")
+            return ""

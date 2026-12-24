@@ -1,18 +1,13 @@
 """Telegram webhook API endpoint."""
-from models.deadlines import parse_deadline
-from services.trip_alerts import (
-    PAYMENT_CONFIRM_CALLBACK,
-    PAYMENT_CONFIRM_ROW,
-    TripAlerts,
-    link_rows,
-)
+from services.payment_actions import PREFIX, confirmation, payment_rows
+from services.trip_alerts import link_rows
 from flask import request, make_response
 from flask_restful import Resource
 
 from storage.base import StorageInterface
 from services import TelegramService, ReservationService, PaymentReminderService, MultiReservationReminderService
 from handlers import CommandHandler, ConversationHandler
-from models import PaymentStatus, UserProgress
+from models import UserProgress
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -85,7 +80,7 @@ class TelegramWebhook(Resource):
                     chat_id = int(message.get("chat", {}).get("id"))
                     text = str(callback.get("data", "")).strip()
 
-                    logger.info(f"🔘 [Inline Button Click] chat_id={chat_id}, callback_data='{text}'")
+                    logger.info("telegram_callback_received")
 
                     # Acknowledge callback immediately to clear Telegram loading spinner
                     if callback_id:
@@ -111,13 +106,13 @@ class TelegramWebhook(Resource):
                     and text.strip() not in ("Y", "y", "예", "네", "N", "n", "아니오", "취소", "CANCEL")
                 )
 
-                if is_password_input:
+                if is_password_input or self.storage.is_waiting_for_admin_password(chat_id):
                     logger.info(f"Received message from chat_id={chat_id}: [PROTECTED_PASSWORD]")
                     # Stage 4: Delete user's plain-text password from Telegram chat immediately
                     if message_id:
                         self.telegram.delete_message(chat_id, message_id)
                 else:
-                    logger.info(f"Received message from chat_id={chat_id}: {text}")
+                    logger.info("telegram_message_received")
             else:
                 return make_response("OK")
 
@@ -132,41 +127,34 @@ class TelegramWebhook(Resource):
                 f"progress={progress_num}"
             )
 
-            payment_confirmed = (
-                text == PAYMENT_CONFIRM_CALLBACK
-                or text.replace(" ", "") in ("결제완료", "결제했어요", "결제했습니다")
-            )
+            if "message" in data and self.storage.is_waiting_for_admin_password(chat_id) and text != "/cancel":
+                self.command_handler.handle_admin_password(chat_id, text)
+                return make_response("OK")
+
+            # A stale button must never be interpreted as confirmation for another booking.
+            is_button = text.startswith(PREFIX) or text == "PAYMENT_CONFIRMED"
+            payment_confirmed = text.replace(" ", "") in ("결제완료", "결제했어요", "결제했습니다")
+            if is_button or payment_confirmed:
+                with self.storage.reservation_lock(chat_id, timeout=60, blocking_timeout=5):
+                    response = self._confirm(chat_id, text, is_button, "callback_query" in data)
+                if is_button and "callback_query" in data:
+                    self.telegram.remove_payment_button(chat_id, message, text)
+                return response
             payment_status = self.storage.get_payment_status(chat_id)
             single_active = payment_status and payment_status.reminder_active and not payment_status.completed
             multi_status = self.storage.get_multi_reservation_status(chat_id)
             multi_active = multi_status and multi_status.should_show_reminder()
+            action = confirmation(chat_id, payment_status, multi_status, self.storage.get_current_seat_index(chat_id))
             cancel_words = ("cancel", "Cancel", "CANCEL", "취소", "CANCEL_RESERVATION")
             if (single_active or multi_active) and text and not text.startswith("/") and text not in cancel_words:
                 if text.replace(" ", "") in ("결제취소", "결제중단"):
                     self.telegram.send_message(
                         chat_id, "결제 화면을 닫아도 예약이 남아 있을 수 있습니다. 예약 내역과 장바구니를 확인해 주세요. "
                         "봇은 예약을 취소하지 않으며 기존 알림은 유지됩니다.",
-                        reply_markup={"inline_keyboard": link_rows(confirm_payment=True)},
+                        reply_markup={"inline_keyboard": link_rows(confirm_payment=action)},
                     )
                     return make_response("OK")
-                if not payment_confirmed:
-                    self.telegram.send_message(
-                        chat_id,
-                        "결제를 마친 경우에만 아래 [✅ 결제완료] 버튼을 눌러 주세요.",
-                        reply_markup={"inline_keyboard": [list(PAYMENT_CONFIRM_ROW)]},
-                    )
-                    return make_response("OK")
-                if single_active:
-                    self.payment_reminder.confirm_payment(chat_id)
-                    return make_response("OK")
-                if self.storage.get_current_seat_index(chat_id) is None:
-                    self.multi_reminder.mark_all_paid(chat_id)
-                    self.storage.reset_retry_count(chat_id)
-                    self.storage.delete_last_search_params(chat_id)
-                    self.telegram.send_message(chat_id, "모든 좌석의 결제 알림을 중단했습니다. 좌석별 발권 내역을 확인해 주세요.",
-                                               reply_markup={"inline_keyboard": link_rows()})
-                    return make_response("OK")
-
+                return self._prompt_payment(chat_id, action)
             # Handle /cancel command first (works in any state)
             is_cancel_intent = (
                 text == "/cancel" or text in cancel_words or
@@ -185,50 +173,7 @@ class TelegramWebhook(Resource):
             # Check if random seating in progress (waiting for payment confirmation)
             current_seat = self.storage.get_current_seat_index(chat_id)
             if current_seat is not None:  # Random seating in progress
-                if not payment_confirmed:
-                    self.telegram.send_message(
-                        chat_id,
-                        "결제를 마친 경우에만 아래 [✅ 결제완료] 버튼을 눌러 주세요.",
-                        reply_markup={"inline_keyboard": [list(PAYMENT_CONFIRM_ROW)]},
-                    )
-                    return make_response("OK")
-                logger.info(f"Payment confirmed for seat {current_seat} by user message, chat_id={chat_id}")
-
-                if not self.multi_reminder.mark_seat_paid(chat_id, current_seat + 1):
-                    self.telegram.send_message(chat_id, "좌석 결제 기한과 발권 내역을 코레일+에서 확인해 주세요.")
-                    return make_response("OK")
-                self.storage.mark_payment_ready(chat_id, current_seat)
-
-                # 3. Clear current seat index so user's subsequent messages don't re-trigger this
-                self.storage.set_current_seat_index(chat_id, None)
-
-                # Send confirmation
-                self.telegram.send_message(
-                    chat_id,
-                    f"✅ {current_seat + 1}번째 좌석 결제 확인!\n\n"
-                    f"다음 좌석 예약을 시작합니다..."
-                )
-
-                return make_response("OK")
-
-            # Gracefully ignore stale payment confirmation button taps
-            if text == PAYMENT_CONFIRM_CALLBACK:
-                self.telegram.send_message(
-                    chat_id,
-                    "이미 결제 완료 처리되었거나 확인 대기 중인 결제가 없습니다."
-                )
-                return make_response("OK")
-
-            # Check if waiting for admin password (takes priority over everything)
-            if self.storage.is_waiting_for_admin_password(chat_id):
-                # User is waiting to enter admin password
-                if self.command_handler.handle_admin_password(chat_id, text):
-                    # Successfully authenticated
-                    return make_response("OK")
-                else:
-                    # Failed authentication
-                    return make_response("OK")
-
+                return self._prompt_payment(chat_id, action)
             # Handle natural language reservation callback query
             if text.startswith("NL_"):
                 if session and in_progress:
@@ -254,134 +199,34 @@ class TelegramWebhook(Resource):
             return make_response("OK")
 
         except Exception as e:
-            logger.error(f"Error handling webhook: {e}", exc_info=True)
+            logger.error("webhook_failed error=%s", type(e).__name__)
             return make_response("OK")  # Still return OK to Telegram
 
-    def get(self):
-        """
-        Handle GET request for callbacks from background processes.
+    def _prompt_payment(self, chat_id, action):
+        self.telegram.send_message(
+            chat_id, "결제를 마친 경우에만 아래 [✅ 결제완료] 버튼을 눌러 주세요." if action else "공식 앱에서 발권 여부를 확인해 주세요.",
+            reply_markup={"inline_keyboard": payment_rows(action) or link_rows()},
+        )
+        return make_response("OK")
 
-        This is used by the background reservation process to notify
-        the bot about reservation results.
-        """
-        try:
-            # Extract parameters
-            chat_id = request.args.get('chatId')
-            msg = request.args.get('msg')
-            status = request.args.get('status')
-            is_multi = request.args.get('isMulti', '0')
-            total_seats = request.args.get('totalSeats', '1')
-            seat_strategy = request.args.get('seatStrategy', 'consecutive')
-
-            if not all([chat_id, msg, status]):
-                logger.warning("Incomplete callback parameters")
-                return make_response("OK")
-
-            chat_id = int(chat_id)
-            is_multi = (is_multi == '1')
-            total_seats = int(total_seats)
-
-            logger.info(
-                f"Callback from background process: chat_id={chat_id}, status={status}, "
-                f"is_multi={is_multi}, total_seats={total_seats}, seat_strategy={seat_strategy}"
-            )
-
-            # The callback only carries an opaque reference to a chat-scoped timetable.
-            journey = None
-            if status == "3":
-                try:
-                    running = self.storage.get_running_reservation(chat_id)
-                    if running and running.search_params:
-                        params = running.search_params
-                        journey = (f"{params.src_locate}→{params.dst_locate} · {params.dep_date} "
-                                   f"{params.dep_time[:2]}:{params.dep_time[2:4]} 이후 · {params.passenger_count}명")
-                except Exception as exc:
-                    logger.warning("Optional journey unavailable (%s)", type(exc).__name__)
-            needs_payment_confirm = status in ("0", "2")
-            markup = {"inline_keyboard": link_rows(journey, confirm_payment=needs_payment_confirm)}
-            trip_id = request.args.get("tripId")
-            if trip_id and status in ("0", "2"):
-                try:
-                    alerts = TripAlerts(self.storage, self.telegram)
-                    trip = next((i for _, i in alerts.entries(chat_id) if i["id"] == trip_id), None)
-                    if trip:
-                        markup = alerts.keyboard(trip)
-                        markup["inline_keyboard"] = [list(PAYMENT_CONFIRM_ROW)] + markup["inline_keyboard"]
-                except Exception:
-                    logger.exception("Optional trip buttons unavailable")
-            self.telegram.send_message(chat_id, msg, reply_markup=markup)
-
-            # Handle different status codes
-            # status=0: Complete success (all reservations done)
-            # status=1: Error/failure
-            # status=2: Partial success (random seating intermediate notification)
-            # status=3: Stop the job but retain already reserved seats for review
-
-            if str(status) == "2":
-                # Partial reservation notification (random seating)
-                logger.info(f"Partial reservation notification for chat_id={chat_id}")
-
-                # Check if multi-reservation status exists and start reminders if needed
-                multi_status = self.storage.get_multi_reservation_status(chat_id)
-                if multi_status:
-                    # Start multi-reservation reminders (checks for duplicates internally)
-                    self.multi_reminder.start_reminders(chat_id)
-
-                # Message already sent above, no further action needed
-                # User will send payment confirmation which will be handled by POST webhook
-                return make_response("OK")
-
-            # If reservation successful (status == 0)
-            if str(status) == "0":
-                logger.info(f"Reservation successful for chat_id={chat_id}")
-
-                session = self.storage.get_user_session(chat_id)
-                reservation_id = (request.args.get("reservationId") or "").strip()
-                deadline = parse_deadline(request.args.get("buyLimitDate"), request.args.get("buyLimitTime"))
-                credentials = session.credentials if session and reservation_id else None
-
-                # Reset user session
-                if session:
-                    session.reset()
-                    self.storage.save_user_session(session)
-
-                # Start appropriate payment reminders
-                # For random seating, multi-reminder is already running (started on first seat)
-                # Don't start duplicate reminder service
-                if seat_strategy == "random":
-                    logger.info(f"Random seating complete - multi-reminder already running for chat_id={chat_id}")
-                    # Multi-reservation reminder was started on first partial callback (status=2)
-                    # It will continue until all seats are paid or expired
-                elif reservation_id or deadline:
-                    self.payment_reminder.start_reminders(chat_id, reservation_id, credentials, deadline)
-                else:
-                    self.payment_reminder.start_reminders(chat_id)
-
-                # Clean up running reservation
-                self.storage.delete_running_reservation(chat_id)
-
-                # Notify subscribers
-                subscribers = self.storage.get_all_subscribers()
-                if session and session.credentials:
-                    user_id = session.credentials.korail_id
-                    self.telegram.send_to_multiple(
-                        subscribers,
-                        f"{user_id}의 예약이 종료되었습니다."
-                    )
-
-            # If reservation failed / ended with error (status == 1)
-            elif str(status) in ("1", "3"):
-                logger.info(f"Reservation ended with error/failure for chat_id={chat_id}. Cleaning up.")
-                session = self.storage.get_user_session(chat_id)
-                if session:
-                    session.reset()
-                    self.storage.save_user_session(session)
-                self.storage.delete_running_reservation(chat_id)
-                if str(status) == "1":
-                    self.storage.delete_multi_reservation_status(chat_id)
-
-            return make_response("OK")
-
-        except Exception as e:
-            logger.error(f"Error handling callback: {e}", exc_info=True)
-            return make_response("OK")
+    def _confirm(self, chat_id, text, is_button, from_callback):
+        single = self.storage.get_payment_status(chat_id)
+        multi = self.storage.get_multi_reservation_status(chat_id)
+        seat = self.storage.get_current_seat_index(chat_id)
+        action = confirmation(chat_id, single, multi, seat)
+        if is_button and (not from_callback or text != action):
+            self.telegram.send_message(chat_id, "이미 결제 완료 처리되었거나 만료된 버튼입니다. /status 를 확인해 주세요.")
+        elif single and single.reminder_active and not single.completed and action:
+            self.payment_reminder.confirm_payment(chat_id)
+        elif seat is not None and action and self.multi_reminder.mark_seat_paid(chat_id, seat + 1):
+            self.storage.mark_payment_ready(chat_id, seat)
+            self.storage.set_current_seat_index(chat_id, None)
+            self.telegram.send_message(chat_id, f"✅ {seat + 1}번째 좌석 사용자 결제 확인. 다음 좌석을 탐색합니다.")
+        elif seat is None and action and self.multi_reminder.mark_all_paid(chat_id):
+            self.storage.reset_retry_count(chat_id)
+            self.storage.delete_last_search_params(chat_id)
+            self.telegram.send_message(chat_id, "모든 좌석의 결제 알림을 중단했습니다. 좌석별 발권 내역을 확인해 주세요.",
+                                       reply_markup={"inline_keyboard": link_rows()})
+        else:
+            self.telegram.send_message(chat_id, "확인 대기 중인 결제가 없습니다. 공식 발권 내역을 확인해 주세요.")
+        return make_response("OK")

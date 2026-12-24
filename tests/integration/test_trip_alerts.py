@@ -122,12 +122,17 @@ def test_worker_to_telegram_opt_in(alerts):
     worker.storage, worker.telegram, worker.chat_id = alerts.storage, alerts.telegram, "7"
     worker.src_locate, worker.dst_locate, worker.dep_date = "서울", "부산", "20261227"
     res = SimpleNamespace(dep_time="183000", arr_time="210700", train_no="123", train_type_name="KTX")
-    with patch("telegramBot.telebotBackProcess.requests.session") as session:
-        session.return_value.get.return_value.status_code = 200
+    from services.reservation_events import ReservationEvents
+    from models import RunningReservation, TrainSearchParams
+    from utils.crypto import CryptoUtil
+    import json
+    alerts.storage.save_running_reservation(RunningReservation(
+        7, 123, job_id="test-job", search_params=TrainSearchParams("20261227", "서울", "부산", "180000")))
+    with patch.dict("os.environ", {"RESERVATION_JOB_ID": "test-job"}):
         worker._send_callback("예약", status=0, trip_reservation=res)
-        params = session.return_value.get.call_args.kwargs["params"]
+    params = json.loads(CryptoUtil.decrypt(alerts.storage.redis.lindex("reservation-events:7", 0)))
     client = app.test_client()
-    assert client.get("/telebot", query_string=params).status_code == 200
+    ReservationEvents(alerts.storage, alerts.telegram, Mock(), Mock()).deliver_next(7)
     rows = alerts.telegram.send_message.call_args.kwargs["reply_markup"]["inline_keyboard"]
     assert "서울→부산 KTX 123" in rows[-2][0]["copy_text"]["text"]
     ident = params["tripId"]

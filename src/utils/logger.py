@@ -3,6 +3,8 @@ Centralized logging configuration for the application.
 
 Provides structured logging with consistent formatting across all modules.
 """
+import json
+import re
 import logging
 import sys
 import time
@@ -25,6 +27,17 @@ def kst_converter(*args):
 logging.Formatter.converter = staticmethod(kst_converter)
 
 
+class RedactedFormatter(logging.Formatter):
+    def format(self, record):
+        message = super().format(record)
+        for secret in (settings.TELEGRAM_BOT_TOKEN, settings.ADMIN_PASSWORD,
+                       settings.TRAIN_ADMIN_PASSWORD, settings.TELEGRAM_WEBHOOK_SECRET):
+            if secret:
+                message = message.replace(secret, "[REDACTED]")
+        return re.sub(r"(?i)(password|korail_pw|token|secret|reservationId)=([^&\s]+)",
+                      r"\1=[REDACTED]", message)
+
+
 class LoggerFactory:
     """Factory for creating configured loggers."""
 
@@ -43,6 +56,10 @@ class LoggerFactory:
                 logging.StreamHandler(sys.stdout)
             ]
         )
+
+        for handler in logging.getLogger().handlers:
+            if isinstance(handler, logging.StreamHandler) and handler.stream is sys.stdout:
+                handler.setFormatter(RedactedFormatter(settings.LOG_FORMAT))
 
         # Suppress noisy third-party library logs
         logging.getLogger("urllib3").setLevel(logging.WARNING)
@@ -86,3 +103,15 @@ def get_logger(name: Optional[str] = None) -> logging.Logger:
         >>> logger.info("Starting reservation process")
     """
     return LoggerFactory.get_logger(name or 'train_agent')
+
+
+def record_event(redis, event):
+    """Fixed event names only. Accounting failures must not change application state."""
+    logger = get_logger("operations")
+    logger.info(json.dumps({"event": event}, separators=(",", ":")))
+    try:
+        key = "operations:" + datetime.now(KST).strftime("%Y%m%d")
+        with redis.pipeline() as pipe:
+            pipe.hincrby(key, event, 1).expire(key, 14 * 86400).execute()
+    except Exception:
+        logger.warning("event_counter_unavailable")

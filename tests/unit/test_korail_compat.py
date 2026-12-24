@@ -263,14 +263,14 @@ class TestNetFunnelClient:
         assert "opcode=5004" in session.post.call_args_list[1][0][0]
         assert "key=ABC123" in session.post.call_args_list[1][0][0]
 
-    def test_netfunnel_fails_open_on_network_error(self):
+    def test_netfunnel_stops_on_network_error(self):
         from utils.netfunnel import NetFunnelClient
 
         session = MagicMock()
         session.post.side_effect = RuntimeError("timeout")
         nf = NetFunnelClient(session, enabled=True)
 
-        entered = False
-        with nf.enter("act_8"):
-            entered = True
-        assert entered is True
+        import pytest
+        from utils.netfunnel import QueueAdmissionError
+        with pytest.raises(QueueAdmissionError), nf.enter("act_8"):
+            pytest.fail("No admission")
