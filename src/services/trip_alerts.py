@@ -23,9 +23,12 @@ HELP = """예정 시각 기준 · 한국 시각 · 실시간 지연 미반영
 
 
 def link_rows(text=None):
+    bridge_url = os.getenv("KORAIL_APP_BRIDGE_URL", "").strip()
     host = os.getenv("NGROK_DOMAIN", "").strip().removeprefix("https://").rstrip("/")
     rows = []
-    if re.fullmatch(r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}", host):
+    if re.fullmatch(r"https://[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[A-Za-z0-9._/-]*)?", bridge_url):
+        rows.append([{"text": "📱 코레일+ 열기", "url": bridge_url}])
+    elif re.fullmatch(r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}", host):
         rows.append([{"text": "📱 코레일+ 열기", "url": f"https://{host}/static/korail.html"}])
     rows.append([{"text": "열차 조회·예매", "url": settings.TRAIN_BOOKING_URL},
                  {"text": "장바구니", "url": settings.TRAIN_CART_URL}])

@@ -17,6 +17,7 @@ from telegramBot.telebotBackProcess import BackgroundReservationProcess
 
 @pytest.fixture
 def alerts(redis_container, monkeypatch):
+    monkeypatch.delenv("KORAIL_APP_BRIDGE_URL", raising=False)
     monkeypatch.setenv("NGROK_DOMAIN", "https://rail.example.org/")
     storage = RedisStorage()
     assert redis_container or storage.redis.connection_pool.connection_kwargs["db"] == 15
@@ -44,8 +45,18 @@ def test_links_only_use_https_and_copy_text(alerts):
 
 @pytest.mark.parametrize("host", ["", "http://rail.example.org", "a.com@evil.com", "rail.com/other"])
 def test_bad_origin_keeps_official_fallback(monkeypatch, host):
+    monkeypatch.delenv("KORAIL_APP_BRIDGE_URL", raising=False)
     monkeypatch.setenv("NGROK_DOMAIN", host)
     assert link_rows()[0][0]["url"] == "https://www.korail.com/ticket/search/general"
+
+
+def test_custom_bridge_url_overrides_ngrok(monkeypatch):
+    monkeypatch.setenv("NGROK_DOMAIN", "rail.example.org")
+    monkeypatch.setenv("KORAIL_APP_BRIDGE_URL", "https://skystar728.github.io/Agent-Conductor/korail.html")
+    assert link_rows()[0][0]["url"] == "https://skystar728.github.io/Agent-Conductor/korail.html"
+
+    monkeypatch.setenv("KORAIL_APP_BRIDGE_URL", "http://insecure.example.com/korail.html")
+    assert link_rows()[0][0]["url"] == "https://rail.example.org/static/korail.html"
 
 
 @freeze_time("2026-12-25 00:00:00")
