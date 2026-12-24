@@ -140,14 +140,17 @@ def test_waitlist_rejects_invalid_or_past_times_and_cancels(db):
     telegram.send_message.assert_not_called()
 
 
-def test_status_separates_user_confirmation_from_issuance(db):
+def test_status_hides_completed_payment_and_shows_pending_only(db):
     telegram, reservation = Mock(), Mock()
     reservation.get_status.return_value = "여정 상태"
     handler = CommandHandler(db, telegram, reservation, Mock())
-    for verification, label in [("UNKNOWN", "사용자 결제 확인"), ("PAID", "발권 확인")]:
-        db.save_payment_status(PaymentStatus(7, completed=True, verification=verification))
-        handler.route_command(7, "/status")
-        assert label in telegram.send_message.call_args.args[1]
+    db.save_payment_status(PaymentStatus(7, completed=True, reminder_active=False, verification="UNKNOWN"))
+    handler.route_command(7, "/status")
+    assert "최근 예약" not in telegram.send_message.call_args.args[1]
+
+    db.save_payment_status(PaymentStatus(7, completed=False, reminder_active=True))
+    handler.route_command(7, "/status")
+    assert "결제 대기 중" in telegram.send_message.call_args.args[1]
 
 
 @freeze_time("2026-12-31 14:59:30")

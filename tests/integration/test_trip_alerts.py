@@ -134,14 +134,13 @@ def test_worker_to_telegram_opt_in(alerts):
     client = app.test_client()
     ReservationEvents(alerts.storage, alerts.telegram, Mock(), Mock()).deliver_next(7)
     rows = alerts.telegram.send_message.call_args.kwargs["reply_markup"]["inline_keyboard"]
-    assert "서울→부산 KTX 123" in rows[-2][0]["copy_text"]["text"]
+    assert rows[-1][0]["text"] == "📱 코레일+ 열기"
     ident = params["tripId"]
     assert next(alerts.entries(7))[1]["mode"] == "off"
-    for data in (rows[-1][0]["callback_data"], "/trip all " + ident):
-        client.post("/telebot", json={"callback_query": {
-            "id": "test", "data": data, "message": {"chat": {"id": 7}}}})
+    client.post("/telebot", json={"callback_query": {
+        "id": "test", "data": "/trip all " + ident, "message": {"chat": {"id": 7}}}})
     assert next(alerts.entries(7))[1]["mode"] == "all"
-    assert alerts.telegram.answer_callback_query.call_count == 2
+    assert alerts.telegram.answer_callback_query.call_count == 1
     client.post("/telebot", json={"message": {"chat": {"id": 7}, "text": "/korail"}})
     assert alerts.telegram.send_message.call_args.kwargs["reply_markup"]["inline_keyboard"] == link_rows()
 

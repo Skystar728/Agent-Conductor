@@ -7,7 +7,7 @@ from config.settings import settings
 from models import MultiReservationStatus, SingleReservationInfo, ReservationPaymentStatus
 from storage.base import StorageInterface
 from services.telegram_service import TelegramService
-from services.trip_alerts import link_rows
+from services.trip_alerts import app_link_rows
 from services.payment_actions import confirmation
 from utils.logger import get_logger
 
@@ -117,7 +117,7 @@ class MultiReservationReminderService:
                 # Generate and send reminder message
                 message = self._generate_reminder_message(status)
                 action = confirmation(chat_id, multi=status, index=self.storage.get_current_seat_index(chat_id))
-                self.telegram.send_message(chat_id, message, reply_markup={"inline_keyboard": link_rows(confirm_payment=action)})
+                self.telegram.send_message(chat_id, message, reply_markup={"inline_keyboard": app_link_rows(confirm_payment=action)})
 
                 # Wait before next reminder
                 urgent = status.get_most_urgent_reservation()

@@ -5,8 +5,8 @@ import threading
 import time
 
 from models.deadlines import parse_deadline
-from services.payment_actions import active_action, payment_rows
-from services.trip_alerts import TripAlerts, link_rows
+from services.payment_actions import active_action
+from services.trip_alerts import app_link_rows
 from utils.crypto import CryptoUtil
 from utils.logger import get_logger, record_event
 
@@ -57,23 +57,9 @@ class ReservationEvents:
                 self.storage.save_user_session(session)
             self.storage.set_current_seat_index(chat, None)
 
-        journey = None
-        if status == "3" and running and running.search_params:
-            p = running.search_params
-            journey = (f"{p.src_locate}→{p.dst_locate} · {p.dep_date} "
-                       f"{p.dep_time[:2]}:{p.dep_time[2:4]} 이후 · {p.passenger_count}명")
-        rows = link_rows(journey)
         if status in ("0", "2"):
-            if data.get("tripId"):
-                try:
-                    alerts = TripAlerts(self.storage, self.telegram)
-                    trip = next((t for _, t in alerts.entries(chat) if t["id"] == data["tripId"]), None)
-                    if trip:
-                        rows = alerts.keyboard(trip)["inline_keyboard"]
-                except Exception:
-                    logger.warning("optional_trip_unavailable")
-            rows = payment_rows(active_action(self.storage, chat)) + rows
-        return {"inline_keyboard": rows}
+            return {"inline_keyboard": app_link_rows(confirm_payment=active_action(self.storage, chat))}
+        return None
 
     def deliver_next(self, chat):
         redis = self.storage.redis

@@ -225,8 +225,7 @@ class TelegramWebhook(Resource):
         elif seat is None and action and self.multi_reminder.mark_all_paid(chat_id):
             self.storage.reset_retry_count(chat_id)
             self.storage.delete_last_search_params(chat_id)
-            self.telegram.send_message(chat_id, "모든 좌석의 결제 알림을 중단했습니다. 좌석별 발권 내역을 확인해 주세요.",
-                                       reply_markup={"inline_keyboard": link_rows()})
+            self.telegram.send_message(chat_id, "모든 좌석의 결제 알림을 중단했습니다. 좌석별 발권 내역을 확인해 주세요.")
         else:
             self.telegram.send_message(chat_id, "확인 대기 중인 결제가 없습니다. 공식 발권 내역을 확인해 주세요.")
         return make_response("OK")

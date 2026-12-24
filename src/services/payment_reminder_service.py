@@ -8,7 +8,7 @@ from models import PaymentStatus
 from models.deadlines import seconds_left, now_kst
 from storage.base import StorageInterface
 from services.telegram_service import TelegramService, MessageTemplates
-from services.trip_alerts import link_rows
+from services.trip_alerts import app_link_rows
 from services.payment_actions import active_action
 from telegramBot.messages import Messages
 from utils.logger import get_logger
@@ -162,7 +162,7 @@ class PaymentReminderService:
                 self.telegram.send_message(
                     chat_id, f"{reason} 코레일+에서 예약과 발권 내역을 확인해 주세요. "
                     "봇은 예약을 취소하거나 탐색을 다시 시작하지 않습니다.",
-                    reply_markup={"inline_keyboard": link_rows()},
+                    reply_markup={"inline_keyboard": app_link_rows()},
                 )
 
         except Exception as e:
@@ -264,10 +264,10 @@ class PaymentReminderService:
     def _send_reminder(self, chat_id: int, minutes: int, seconds: int) -> None:
         """Send a payment reminder message."""
         message = MessageTemplates.payment_reminder(minutes, seconds)
-        self.telegram.send_message(chat_id, message, reply_markup={"inline_keyboard": link_rows(confirm_payment=active_action(self.storage, chat_id))})
+        self.telegram.send_message(chat_id, message, reply_markup={"inline_keyboard": app_link_rows(confirm_payment=active_action(self.storage, chat_id))})
         logger.debug(f"Sent payment reminder to chat_id={chat_id}, remaining={minutes}m {seconds}s")
 
     def _send_completion_message(self, chat_id: int) -> None:
         """Send reminder stopped message (user sent a message)."""
-        self.telegram.send_message(chat_id, Messages.PAYMENT_REMINDER_STOPPED, reply_markup={"inline_keyboard": link_rows()})
+        self.telegram.send_message(chat_id, Messages.PAYMENT_REMINDER_STOPPED)
         logger.info(f"Sent reminder stopped message to chat_id={chat_id}")

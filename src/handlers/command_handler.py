@@ -155,20 +155,14 @@ class CommandHandler:
 
         status_message = self.reservation.get_status(chat_id)
         payment = self.storage.get_payment_status(chat_id)
-        if payment:
-            labels = {
-                "PAYMENT_PENDING": "결제 대기", "USER_CONFIRMED": "사용자 결제 확인 · 발권 확인 필요",
-                "ISSUED": "발권 확인", "UNPAID": "미결제 확인",
-                "CHECK_REQUIRED": "공식 앱 확인 필요", "DEADLINE_PASSED": "기한 경과 · 발권 확인 중",
-                "REMINDER_STOPPED": "알림 중단",
-            }
-            status_message += f"\n\n최근 예약 · {labels.get(payment.state, '확인 필요')}"
+        if payment and payment.reminder_active and not payment.completed:
+            status_message += "\n\n결제 대기 중"
             if payment.deadline:
                 status_message += "\n" + deadline_text(payment.deadline)
         multi = self.storage.get_multi_reservation_status(chat_id)
-        if multi:
+        if multi and multi.should_show_reminder():
             for seat in multi.reservations:
-                state = {"pending": "결제 대기", "paid": "사용자 결제 확인 · 발권 확인 필요", "cancelled": "취소",
+                state = {"pending": "결제 대기", "paid": "사용자 결제 확인", "cancelled": "취소",
                          "check_required": "확인 필요"}.get(seat.status.value, "확인 필요")
                 if seat.is_expired():
                     state = "기한 경과 · 발권 확인 필요"
@@ -176,15 +170,12 @@ class CommandHandler:
         waiting = Waitlist(self.storage, self.telegram).summary(chat_id)
         if waiting:
             status_message += "\n\n예약대기 알림 (한국 시각)\n" + waiting
-        trips = TripAlerts(self.storage, self.telegram).summary(chat_id)
-        if trips:
-            status_message += "\n\n출발·도착 알림 (예정 시각)\n" + trips
         user_res = self.storage.get_running_reservation(chat_id)
         action = active_action(self.storage, chat_id)
-        rows = [[{"text": "출발·도착 알림 관리", "callback_data": "/trip"}]] + link_rows(confirm_payment=action)
-        markup = {"inline_keyboard": rows}
+        rows = payment_rows(action)
         if not user_res:
-            markup["inline_keyboard"].append([{"text": "🚀 새 여정 시작 (/start)", "callback_data": "/start"}])
+            rows.append([{"text": "🚀 새 여정 시작 (/start)", "callback_data": "/start"}])
+        markup = {"inline_keyboard": rows} if rows else None
         self.telegram.send_message(chat_id, status_message, reply_markup=markup)
 
     def handle_edit(self, chat_id: int) -> None:

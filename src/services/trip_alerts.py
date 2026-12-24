@@ -23,14 +23,32 @@ HELP = """예정 시각 기준 · 한국 시각 · 실시간 지연 미반영
 /trip cancel 설정번호 · 일정 삭제"""
 
 
-def link_rows(text=None, confirm_payment=None):
+def _korail_app_button():
     bridge_url = os.getenv("KORAIL_APP_BRIDGE_URL", "").strip()
     host = os.getenv("NGROK_DOMAIN", "").strip().removeprefix("https://").rstrip("/")
-    rows = payment_rows(confirm_payment)
     if re.fullmatch(r"https://[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[A-Za-z0-9._/-]*)?", bridge_url):
-        rows.append([{"text": "📱 코레일+ 열기", "url": bridge_url}])
-    elif re.fullmatch(r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}", host):
-        rows.append([{"text": "📱 코레일+ 열기", "url": f"https://{host}/static/korail.html"}])
+        return [{"text": "📱 코레일+ 열기", "url": bridge_url}]
+    if re.fullmatch(r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}", host):
+        return [{"text": "📱 코레일+ 열기", "url": f"https://{host}/static/korail.html"}]
+    return None
+
+
+def app_link_rows(confirm_payment=None):
+    """Compact keyboard for reservation success and payment reminders."""
+    rows = payment_rows(confirm_payment)
+    app_btn = _korail_app_button()
+    if app_btn:
+        rows.append(app_btn)
+    else:
+        rows.append([{"text": "예약 조회·결제", "url": settings.TRAIN_RESERVATION_URL}])
+    return rows
+
+
+def link_rows(text=None, confirm_payment=None):
+    rows = payment_rows(confirm_payment)
+    app_btn = _korail_app_button()
+    if app_btn:
+        rows.append(app_btn)
     rows.append([{"text": "열차 조회·예매", "url": settings.TRAIN_BOOKING_URL},
                  {"text": "장바구니", "url": settings.TRAIN_CART_URL}])
     rows.append([{"text": "예약 조회·결제", "url": settings.TRAIN_RESERVATION_URL},
