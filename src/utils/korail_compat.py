@@ -1,4 +1,4 @@
-"""Korail+ 7.0.10 compatibility client and DynaPath v2 (SDK 2.0.1) implementation.
+"""Korail+ 7.0.10 compatibility client and DynaPath v2 (SDK 2.0.3) implementation.
 
 Replaces the deprecated DynaPath v1 (bEeEP...) engine rejected by Korail with
 -8204 since 2026-10-21, and uses the context-aware v2 declaration envelope
@@ -57,11 +57,11 @@ TLS_IMPERSONATE_PROFILE = "chrome131_android"
 API_HOST = "smart.letskorail.com"
 KORAIL_MOBILE = f"https://{API_HOST}:443/classes/com.korail.mobile"
 KORAIL_LOGIN = f"{KORAIL_MOBILE}.login.Login"
-KORAIL_LOGOUT = f"{KORAIL_MOBILE}.common.logout"
+KORAIL_LOGOUT = f"{KORAIL_MOBILE}.login.Logout"
 KORAIL_SEARCH_SCHEDULE = f"{KORAIL_MOBILE}.seatMovie.ScheduleView"
 KORAIL_TICKETRESERVATION = f"{KORAIL_MOBILE}.certification.TicketReservation"
 KORAIL_CANCEL = f"{KORAIL_MOBILE}.reservationCancel.ReservationCancelChk"
-KORAIL_MYTICKETLIST = f"{KORAIL_MOBILE}.myTicket.MyTicketList"
+KORAIL_MYTICKETLIST = f"{KORAIL_MOBILE}.myTicket.MyTicketNewList.do"
 KORAIL_MYTICKET_SEAT = f"{KORAIL_MOBILE}.refunds.SelTicketInfo"
 KORAIL_MYRESERVATIONLIST = f"{KORAIL_MOBILE}.reservation.ReservationView"
 KORAIL_CODE = f"{KORAIL_MOBILE}.common.code.do"
@@ -96,10 +96,10 @@ def generate_synthetic_android_id() -> str:
 
 
 class DynaPathV2Engine:
-    """DynaPath v2 (SDK 2.0.1) declaration token generator for Korail+ 7.0.10+.
+    """DynaPath v2 (SDK 2.0.3) declaration token generator for Korail+ 7.0.10+.
 
     Wire format:
-      plaintext = "!v=2&es=<op_id>&ts=<ms>&st=Android&sv=2.0.1&ai=korailplus&..."
+      plaintext = "!v=2&es=<op_id>&ts=<ms>&st=Android&sv=2.0.3&ai=korailplus&..."
       keystream = SHA256(SECRET || LE32(nonce) || BE32(block_idx))
       ciphertext = plaintext XOR keystream
       mac3 = SHA256(SECRET || LE32(nonce) || ciphertext)[:3]
@@ -107,7 +107,8 @@ class DynaPathV2Engine:
     """
 
     TOKEN_PREFIX = "201"
-    SDK_VERSION = "2.0.1"
+    # Korail+ 7.1.5 APK passes "2.0.3" to DynaPathNative.declarationToken (J0.a)
+    SDK_VERSION = "2.0.3"
     APP_ID = "korailplus"
     OS_TYPE = "Android"
     OS_VERSION = "14"
@@ -118,14 +119,25 @@ class DynaPathV2Engine:
     STRONGBOX = 0
     DEFAULT_KL = "990094375841594426"
 
-    # Build-embedded public protocol constant of DynaPath mobile SDK 2.0.1
+    # Build-embedded public protocol constant of the DynaPath SDK in Korail+ 7.1.5
     _SECRET = b"9a330fd663b62c5f888a7ce76ac7202d93f646b4e0bd605cd4183278ca4ca888"
     _ALPHABET = "TeFOuQBxj1qRUHwKkymSY8l3psvCzAL5tofNcihg9WDG072EZ4bVad6rJnPXIM"
     _WORD_WIDTHS = (0, 2, 3, 5, 6)
 
-    # Active software declaration op_id (288904575606514493 was blacklisted with 403/-2000)
-    DEFAULT_OP_ID = 893617653734745139
-    _BLACKLISTED_OP_IDS = frozenset({288904575606514493})
+    # op_id state machine from the decompiled Korail+ 7.1.5 SDK (a.J0): success keeps the fresh
+    # id, a rejection moves to a failure state. The SDK's 288904575606514493 retry id requires
+    # extra data bytes we do not send (403 with the full envelope on 2026-12-24), so the
+    # failure-with-reason id 674926635053674478 is used instead; it passed the live probe.
+    # 893617653734745139 began 403/-2000 and is not initialized anywhere in J0's token path.
+    DEFAULT_OP_ID = 533034890897565508
+    RETRY_OP_ID = 674926635053674478
+
+    def __init__(self) -> None:
+        self._current_op_id = self.DEFAULT_OP_ID
+
+    def note_result(self, ok: bool) -> None:
+        """Mirror a.J0: success returns to the fresh id, rejection moves to a failure id."""
+        self._current_op_id = self.DEFAULT_OP_ID if ok else self.RETRY_OP_ID
 
     @staticmethod
     def _b64url(value: str) -> str:
@@ -164,8 +176,11 @@ class DynaPathV2Engine:
             parts.append("".join(digits))
         return "".join(parts)
 
-    def _build_envelope(self, device_id: str, ts: int, url: str, op_id: int) -> bytes:
-        """Build context-aware declaration plaintext envelope."""
+    def _build_envelope(self, device_id: str, ts: int, op_id: int) -> bytes:
+        """Build the declaration plaintext envelope with full attestation fields.
+
+        The real app sends mf/bd/sl/sb/kl on every declaration, not only login.
+        """
         facts = [
             "!v=2",
             f"es={op_id}",
@@ -176,35 +191,27 @@ class DynaPathV2Engine:
             f"os={self._b64url(self.OS_VERSION)}",
             f"dm={self._b64url(self.DEVICE_MODEL)}",
             f"iid={self._b64url(device_id)}",
+            f"mf={self._b64url(self.MANUFACTURER)}",
+            f"bd={self._b64url(self.BOARD)}",
+            f"sl={self.SDK_INT}",
+            f"sb={self.STRONGBOX}",
+            f"kl={self.DEFAULT_KL}",
         ]
-        if "login.Login" in url:
-            facts.extend(
-                (
-                    f"mf={self._b64url(self.MANUFACTURER)}",
-                    f"bd={self._b64url(self.BOARD)}",
-                    f"sl={self.SDK_INT}",
-                    f"sb={self.STRONGBOX}",
-                    f"kl={self.DEFAULT_KL}",
-                )
-            )
         return "&".join(facts).encode("ascii")
 
     def generate_token(
         self,
         device_id: str,
-        url: str = "",
         ts: Optional[int] = None,
         nonce: Optional[int] = None,
         op_id: Optional[int] = None,
     ) -> str:
         """Generate a fresh x-dynapath-m-token header value."""
-        effective_op_id = self.DEFAULT_OP_ID if op_id is None else op_id
-        if effective_op_id in self._BLACKLISTED_OP_IDS:
-            raise ValueError(f"op_id {effective_op_id} is blacklisted by Korail WAF")
+        effective_op_id = self._current_op_id if op_id is None else op_id
 
         effective_ts = int(time.time() * 1000) if ts is None else ts
         effective_nonce = secrets.randbits(32) if nonce is None else nonce
-        payload = self._build_envelope(device_id, effective_ts, url, effective_op_id)
+        payload = self._build_envelope(device_id, effective_ts, effective_op_id)
         return self.encode_declaration(payload, effective_nonce)
 
 
@@ -212,8 +219,8 @@ class KorailClient(BaseKorail):
     """Subclass of korail2.Korail implementing Korail+ 7.0.10 API and DynaPath v2."""
 
     _device = "AD"
-    _version = "250722001"
-    _app_version = "7.0.10"
+    _version = "440973187"
+    _app_version = "7.1.5"
     _sid_key = b"2485dd54d9deaa36"
     _key = "korail1234567890"
     REQUEST_TIMEOUT = 15.0
@@ -269,7 +276,13 @@ class KorailClient(BaseKorail):
     def logout(self) -> None:
         """Logout from Korail server with explicit timeout and clean session state."""
         try:
-            self._session.get(KORAIL_LOGOUT, timeout=self.REQUEST_TIMEOUT)
+            data = {
+                "Device": self._device,
+                "Version": self._version,
+                "AppVersion": self._app_version,
+                "Key": self._key,
+            }
+            self._session.post(KORAIL_LOGOUT, data=data, timeout=self.REQUEST_TIMEOUT)
         finally:
             self.logined = False
 
@@ -286,7 +299,7 @@ class KorailClient(BaseKorail):
         sid = None
         if any(path in url for path in DYNAPATH_PATHS):
             ts = int(time.time() * 1000)
-            token = self._engine.generate_token(self._device_id, url=url, ts=ts)
+            token = self._engine.generate_token(self._device_id, ts=ts)
             headers["x-dynapath-m-token"] = token
             if include_sid:
                 sid = self._generate_sid(ts)
@@ -303,10 +316,9 @@ class KorailClient(BaseKorail):
                 pass
         return getattr(response, "text", "") or ""
 
-    @classmethod
-    def _parse_response_json(cls, response) -> dict:
+    def _parse_response_json(self, response) -> dict:
         """Parse JSON response and surface HTTP/WAF errors cleanly with status_code."""
-        body_text = cls._decode_response_text(response)
+        body_text = self._decode_response_text(response)
         try:
             payload = json.loads(body_text)
         except (ValueError, TypeError) as exc:
@@ -317,17 +329,22 @@ class KorailClient(BaseKorail):
             err.status_code = response.status_code
             raise err from exc
 
-        if response.status_code >= 400 or (
-            isinstance(payload, dict)
-            and "strResult" not in payload
+        if not isinstance(payload, dict):
+            err = KorailError(f"Invalid response (HTTP {response.status_code})", f"HTTP_{response.status_code}")
+            err.status_code = response.status_code
+            raise err
+        code = payload.get("dynaPathResultCode") or payload.get("code") or f"HTTP_{response.status_code}"
+        if response.status_code >= 400 or str(code) == "-2000" or (
+            "strResult" not in payload
             and ("code" in payload or "dynaPathResultCode" in payload)
         ):
-            code = payload.get("dynaPathResultCode") or payload.get("code") or f"HTTP_{response.status_code}"
             msg = payload.get("message") or payload.get("h_msg_txt") or f"HTTP {response.status_code} error"
             err = KorailError(f"{msg} (code: {code})", str(code))
             err.status_code = response.status_code
+            self._engine.note_result(False)
             raise err
 
+        self._engine.note_result(True)
         return payload
 
     def _enc_password(self, password: str) -> Optional[str]:
@@ -387,6 +404,9 @@ class KorailClient(BaseKorail):
         }
 
         r = self._session.post(KORAIL_LOGIN, data=data, headers=headers, timeout=self.REQUEST_TIMEOUT)
+        if r.status_code == 403:
+            self.logined = False
+            self._parse_response_json(r)
         body_text = self._decode_response_text(r)
         try:
             j = json.loads(body_text)
@@ -395,6 +415,10 @@ class KorailClient(BaseKorail):
             logger.warning(f"Korail login failed with non-JSON response (HTTP {r.status_code}): {body_text[:200]}")
             return False
 
+        if str(j.get("dynaPathResultCode") or j.get("code")) == "-2000":
+            self.logined = False
+            self._engine.note_result(False)
+            raise KorailError("Access denied (-2000)", "-2000")
         if j.get("strResult") == "SUCC" and j.get("strMbCrdNo"):
             self._key = j.get("Key", self._key)
             self.membership_number = j.get("strMbCrdNo")
@@ -467,7 +491,9 @@ class KorailClient(BaseKorail):
             "mbCrdNo": self.membership_number or "",
         }
 
-        with self._netfunnel.enter(NETFUNNEL_ACTION_INQUIRY):
+        with self._netfunnel.enter(NETFUNNEL_ACTION_INQUIRY) as nf_key:
+            if nf_key:
+                data["nfKey"] = nf_key
             r = self._session.post(url, data=data, headers=headers, timeout=self.REQUEST_TIMEOUT)
         j = self._parse_response_json(r)
 
@@ -580,7 +606,9 @@ class KorailClient(BaseKorail):
         for idx, psg in enumerate(passengers, 1):
             data.update(psg.get_dict(idx))
 
-        with self._netfunnel.enter(NETFUNNEL_ACTION_RESERVE):
+        with self._netfunnel.enter(NETFUNNEL_ACTION_RESERVE) as nf_key:
+            if nf_key:
+                data["nfKey"] = nf_key
             r = self._session.post(url, data=data, headers=headers, timeout=self.REQUEST_TIMEOUT)
         j = self._parse_response_json(r)
         if self._result_check(j):
@@ -590,6 +618,41 @@ class KorailClient(BaseKorail):
                 if len(rsvlist) == 1:
                     return rsvlist[0]
             return None
+
+    def issued_reservation_ids(self):
+        """Read only explicit PNRs. The upstream Ticket model discards this field."""
+        response = self._session.post(KORAIL_MYTICKETLIST, data={
+            "Device": self._device, "Version": self._version,
+            "AppVersion": self._app_version, "Key": self._key,
+            "txtIndex": "1", "h_page_no": "1", "txtDeviceId": "",
+            "h_abrd_dt_from": "", "h_abrd_dt_to": "",
+        }, timeout=self.REQUEST_TIMEOUT)
+        data = self._parse_response_json(response)
+        if data.get("strResult") != "SUCC":
+            raise ValueError("Ticket list unavailable")
+        ids = set()
+        for item in data["reservation_list"]:
+            for ticket in item["ticket_list"]:
+                for train in ticket["train_info"]:
+                    pnr = train.get("h_pnr_no") or ticket.get("h_pnr_no") or item.get("h_pnr_no")
+                    if pnr:
+                        ids.add(str(pnr).strip())
+        return ids
+
+    def reservations(self):
+        """Preserve HTTP errors when reading outstanding reservations."""
+        response = self._session.post(KORAIL_MYRESERVATIONLIST, data={
+            "Device": self._device, "Version": self._version,
+            "AppVersion": self._app_version, "Key": self._key,
+        }, timeout=self.REQUEST_TIMEOUT)
+        data = self._parse_response_json(response)
+        try:
+            if self._result_check(data):
+                return [Reservation(train) for journey in data["jrny_infos"]["jrny_info"]
+                        for train in journey["train_infos"]["train_info"]]
+        except NoResultsError:
+            return []
+        raise ValueError("Reservation list unavailable")
 
     def cancel(self, rsv: Reservation) -> bool:
         """Cancel an unpaid reservation using Korail+ 7.0.10 POST form body."""

@@ -20,6 +20,7 @@ NETFUNNEL_BASE_URL = "https://nf.letskorail.com"
 NETFUNNEL_SERVICE_ID = "service_1"
 NETFUNNEL_ACTION_INQUIRY = "act_8"
 NETFUNNEL_ACTION_RESERVE = "act_14"
+NETFUNNEL_ACTION_RESERVE_PEAK = "act_14_2"
 
 _NODE_HOST_RE = re.compile(r"^(?:nf|rnf[1-9][0-9]?)\.letskorail\.com$")
 _RESPONSE_RE = re.compile(r"(?:^|['\"])(?:[0-9]+:)?([+-]?\d+):([^'\";]*)")
@@ -75,6 +76,8 @@ class NetFunnelClient:
 
     def _post(self, url: str) -> str:
         resp = self._session.post(url, data=b"", headers=self.HEADERS, timeout=self.timeout)
+        if getattr(resp, "status_code", 200) == 403:
+            raise PermissionError("NetFunnel HTTP 403")
         if getattr(resp, "status_code", 200) >= 400:
             raise RuntimeError(f"NetFunnel HTTP {resp.status_code}")
         return resp.text
@@ -93,7 +96,7 @@ class NetFunnelClient:
     def enter(self, action: str):
         """Acquire a NetFunnel slot before calling a protected endpoint, and release after."""
         if not self.enabled:
-            yield
+            yield ""
             return
 
         started = time.monotonic()
@@ -128,11 +131,13 @@ class NetFunnelClient:
                     params = {"opcode": "5002", "key": key}
                     continue
                 break
+        except PermissionError:
+            raise
         except Exception as err:
             # Fail-open so a transient NetFunnel outage never blocks train searches
             logger.debug(f"NetFunnel admission skipped ({action}): {err}")
 
         try:
-            yield
+            yield key
         finally:
             self._complete(key, node_url)

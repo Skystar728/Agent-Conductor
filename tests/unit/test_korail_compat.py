@@ -1,4 +1,4 @@
-"""Unit tests for Korail+ 7.0.10 client and DynaPath v2 token generation."""
+"""Unit tests for Korail+ 7.1.5 client and DynaPath v2 token generation."""
 
 import hashlib
 import json
@@ -10,7 +10,9 @@ import pytest
 from korail2 import KorailError, ReserveOption, TrainType
 from utils.korail_compat import (
     DynaPathV2Engine,
-    KORAIL_LOGIN,
+    KORAIL_LOGOUT,
+    KORAIL_MYRESERVATIONLIST,
+    KORAIL_MYTICKETLIST,
     KORAIL_SEARCH_SCHEDULE,
     KORAIL_TICKETRESERVATION,
     KorailClient,
@@ -56,35 +58,33 @@ def _decode_v2_token(token: str) -> bytes:
 
 
 class TestDynaPathV2Engine:
-    def test_data_endpoint_uses_short_envelope_and_valid_mac(self):
+    def test_data_endpoint_uses_full_envelope_and_valid_mac(self):
         engine = DynaPathV2Engine()
         token = engine.generate_token(
             device_id="0123456789abcdef",
-            url=KORAIL_SEARCH_SCHEDULE,
             ts=1766365200000,
             nonce=0x12345678,
         )
         assert token.startswith("201")
         plaintext = _decode_v2_token(token).decode("ascii")
-        assert plaintext.startswith("!v=2&es=893617653734745139&ts=1766365200000&st=Android&sv=2.0.1&ai=korailplus&")
+        assert plaintext.startswith("!v=2&es=533034890897565508&ts=1766365200000&st=Android&sv=2.0.3&ai=korailplus&")
         assert "&os=" in plaintext
         assert "&dm=" in plaintext
         assert "&iid=" in plaintext
-        # Short data envelope must not include login-only hardware/device fields
-        assert "&mf=" not in plaintext
-        assert "&kl=" not in plaintext
+        # The real app sends full attestation fields on every declaration, not only login
+        assert "&mf=" in plaintext
+        assert "&kl=990094375841594426" in plaintext
         assert "&ec=" not in plaintext
 
     def test_login_endpoint_uses_login_envelope(self):
         engine = DynaPathV2Engine()
         token = engine.generate_token(
             device_id="0123456789abcdef",
-            url=KORAIL_LOGIN,
             ts=1766365200000,
             nonce=0x00ABCDEF,
         )
         plaintext = _decode_v2_token(token).decode("ascii")
-        assert "es=893617653734745139" in plaintext
+        assert "es=533034890897565508" in plaintext
         assert "&mf=" in plaintext
         assert "&bd=" in plaintext
         assert "&sl=34" in plaintext
@@ -92,17 +92,21 @@ class TestDynaPathV2Engine:
         assert "&kl=990094375841594426" in plaintext
         assert "&ec=" not in plaintext
 
-    def test_blacklisted_op_id_raises(self):
+    def test_op_id_state_machine_transitions(self):
         engine = DynaPathV2Engine()
-        with pytest.raises(ValueError, match="blacklisted"):
-            engine.generate_token("0123456789abcdef", op_id=288904575606514493)
+        engine.note_result(False)
+        rejected = _decode_v2_token(engine.generate_token("0123456789abcdef", ts=1766365200000, nonce=1)).decode("ascii")
+        assert "es=674926635053674478" in rejected
+        engine.note_result(True)
+        accepted = _decode_v2_token(engine.generate_token("0123456789abcdef", ts=1766365200000, nonce=2)).decode("ascii")
+        assert "es=533034890897565508" in accepted
 
 
 class TestKorailClientProtocol:
     def test_backward_compatible_alias(self):
         assert KorailClient708 is KorailClient
 
-    def test_search_train_posts_form_data_with_7_0_10_and_v2_token(self):
+    def test_search_train_posts_form_data_with_7_1_5_and_v2_token(self):
         client = KorailClient("user@example.com", "pw", auto_login=False, enable_netfunnel=False)
         mock_resp = MagicMock()
         mock_resp.status_code = 200
@@ -117,11 +121,11 @@ class TestKorailClientProtocol:
             assert args[0] == KORAIL_SEARCH_SCHEDULE
             assert "data" in kwargs
             assert "params" not in kwargs
-            assert kwargs["data"]["Version"] == "250722001"
-            assert kwargs["data"]["AppVersion"] == "7.0.10"
+            assert kwargs["data"]["Version"] == "440973187"
+            assert kwargs["data"]["AppVersion"] == "7.1.5"
             assert kwargs["headers"]["x-dynapath-m-token"].startswith("201")
 
-    def test_reserve_uses_post_form_data_with_7_0_10_and_v2_token(self):
+    def test_reserve_uses_post_form_data_with_7_1_5_and_v2_token(self):
         client = KorailClient("user@example.com", "pw", auto_login=False, enable_netfunnel=False)
         mock_train = MagicMock()
         mock_train.has_seat.return_value = True
@@ -147,20 +151,22 @@ class TestKorailClientProtocol:
             args, kwargs = mock_post.call_args
             assert args[0] == KORAIL_TICKETRESERVATION
             assert "data" in kwargs
-            assert kwargs["data"]["Version"] == "250722001"
-            assert kwargs["data"]["AppVersion"] == "7.0.10"
+            assert kwargs["data"]["Version"] == "440973187"
+            assert kwargs["data"]["AppVersion"] == "7.1.5"
             assert kwargs["headers"]["x-dynapath-m-token"].startswith("201")
 
     def test_parse_response_json_raises_korail_error_with_status_on_403_waf(self):
+        client = KorailClient("user@example.com", "pw", auto_login=False, enable_netfunnel=False)
         mock_resp = MagicMock()
         mock_resp.status_code = 403
         mock_resp.text = json.dumps({"code": -2000, "message": "매크로 등 미허가 도구 사용 시 이용이 제한될 수 있습니다."})
 
         with pytest.raises(KorailError) as exc_info:
-            KorailClient._parse_response_json(mock_resp)
+            client._parse_response_json(mock_resp)
 
         assert getattr(exc_info.value, "status_code", None) == 403
         assert "-2000" in str(exc_info.value)
+        assert client._engine._current_op_id == client._engine.RETRY_OP_ID
 
     def test_cancel_posts_form_body_with_timeout_and_app_version(self):
         client = KorailClient("user@example.com", "pw", auto_login=False)
@@ -179,7 +185,7 @@ class TestKorailClientProtocol:
             mock_post.assert_called_once()
             _, kwargs = mock_post.call_args
             assert kwargs["data"]["txtPnrNo"] == "320261203502109"
-            assert kwargs["data"]["AppVersion"] == "7.0.10"
+            assert kwargs["data"]["AppVersion"] == "7.1.5"
             assert kwargs["timeout"] == KorailClient.REQUEST_TIMEOUT
 
     def test_close_releases_http_session(self):
@@ -187,6 +193,45 @@ class TestKorailClientProtocol:
         with patch.object(client._session, "close") as mock_close:
             client.close()
             mock_close.assert_called_once()
+
+    def test_logout_posts_to_login_logout_endpoint(self):
+        client = KorailClient("user@example.com", "pw", auto_login=False, enable_netfunnel=False)
+        client.logined = True
+        with patch.object(client._session, "post") as mock_post:
+            client.logout()
+            mock_post.assert_called_once()
+            args, kwargs = mock_post.call_args
+            assert args[0] == KORAIL_LOGOUT
+            assert args[0].endswith("/classes/com.korail.mobile.login.Logout")
+            assert kwargs["data"]["AppVersion"] == "7.1.5"
+            assert client.logined is False
+
+    def test_issued_reservation_ids_and_reservations_use_post_form_data(self):
+        client = KorailClient("user@example.com", "pw", auto_login=False, enable_netfunnel=False)
+
+        ticket_resp = MagicMock(
+            status_code=200,
+            text=json.dumps({
+                "strResult": "SUCC",
+                "reservation_list": [{"ticket_list": [{"train_info": [{"h_pnr_no": "320261203502109"}]}]}],
+            }),
+        )
+        with patch.object(client._session, "post", return_value=ticket_resp) as mock_post:
+            assert client.issued_reservation_ids() == {"320261203502109"}
+            args, kwargs = mock_post.call_args
+            assert args[0] == KORAIL_MYTICKETLIST
+            assert args[0].endswith("/classes/com.korail.mobile.myTicket.MyTicketNewList.do")
+            assert kwargs["data"]["AppVersion"] == "7.1.5"
+
+        rsv_resp = MagicMock(
+            status_code=200,
+            text=json.dumps({"strResult": "FAIL", "h_msg_cd": "P100", "h_msg_txt": "No results"}),
+        )
+        with patch.object(client._session, "post", return_value=rsv_resp) as mock_post:
+            assert client.reservations() == []
+            args, kwargs = mock_post.call_args
+            assert args[0] == KORAIL_MYRESERVATIONLIST
+            assert kwargs["data"]["AppVersion"] == "7.1.5"
 
 
 class TestNetFunnelClient:
@@ -209,8 +254,8 @@ class TestNetFunnelClient:
         session.post.side_effect = [admit_resp, complete_resp]
 
         nf = NetFunnelClient(session, enabled=True)
-        with nf.enter("act_8"):
-            pass
+        with nf.enter("act_8") as nf_key:
+            assert nf_key == "ABC123"
 
         assert session.post.call_count == 2
         assert "opcode=5101" in session.post.call_args_list[0][0][0]
