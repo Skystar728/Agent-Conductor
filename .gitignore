@@ -56,7 +56,8 @@ htmlcov/
 # Internal index
 .codegraph
 
-# Private host scripts & Tailscale
+# Private host scripts, handoff notes & Tailscale
 scripts/
+HANDOFF.md
 *tailscale*
 
