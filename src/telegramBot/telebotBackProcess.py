@@ -253,7 +253,7 @@ class BackgroundReservationProcess:
    🔗 바로가기: {settings.TRAIN_PAYMENT_URL}
    (로그인 ➡️ 나의 티켓/예약 승차권 ➡️ 결제)
 
-💡 결제 완료 후 ‘결제완료’를 입력하시면 리마인더 알림이 중단됩니다."""
+💡 결제 완료 후 아래 [✅ 결제완료] 버튼을 누르시면 리마인더 알림이 중단됩니다."""
 
                 if is_random and total_seats > 1:
                     all_reservations = getattr(reservation, '_all_reservations', [reservation])
@@ -754,7 +754,7 @@ class BackgroundReservationProcess:
 🌐 [웹 브라우저 결제]
    🔗 바로가기: {settings.TRAIN_PAYMENT_URL}
 
-💡 결제 후 ‘결제완료’를 보내 주세요. 다음 좌석은 확인 후에만 탐색합니다.
+💡 결제 후 아래 [✅ 결제완료] 버튼을 눌러 주세요. 다음 좌석은 확인 후에만 탐색합니다.
 """
 
     def _build_final_random_message(self, all_reservations: list, total_seats: int) -> str:

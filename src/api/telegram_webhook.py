@@ -1,6 +1,11 @@
 """Telegram webhook API endpoint."""
 from models.deadlines import parse_deadline
-from services.trip_alerts import TripAlerts, link_rows
+from services.trip_alerts import (
+    PAYMENT_CONFIRM_CALLBACK,
+    PAYMENT_CONFIRM_ROW,
+    TripAlerts,
+    link_rows,
+)
 from flask import request, make_response
 from flask_restful import Resource
 
@@ -127,7 +132,10 @@ class TelegramWebhook(Resource):
                 f"progress={progress_num}"
             )
 
-            payment_confirmed = text.replace(" ", "") in ("결제완료", "결제했어요", "결제했습니다")
+            payment_confirmed = (
+                text == PAYMENT_CONFIRM_CALLBACK
+                or text.replace(" ", "") in ("결제완료", "결제했어요", "결제했습니다")
+            )
             payment_status = self.storage.get_payment_status(chat_id)
             single_active = payment_status and payment_status.reminder_active and not payment_status.completed
             multi_status = self.storage.get_multi_reservation_status(chat_id)
@@ -138,11 +146,15 @@ class TelegramWebhook(Resource):
                     self.telegram.send_message(
                         chat_id, "결제 화면을 닫아도 예약이 남아 있을 수 있습니다. 예약 내역과 장바구니를 확인해 주세요. "
                         "봇은 예약을 취소하지 않으며 기존 알림은 유지됩니다.",
-                        reply_markup={"inline_keyboard": link_rows()},
+                        reply_markup={"inline_keyboard": link_rows(confirm_payment=True)},
                     )
                     return make_response("OK")
                 if not payment_confirmed:
-                    self.telegram.send_message(chat_id, "결제를 마친 경우에만 ‘결제완료’를 입력해 주세요.")
+                    self.telegram.send_message(
+                        chat_id,
+                        "결제를 마친 경우에만 아래 [✅ 결제완료] 버튼을 눌러 주세요.",
+                        reply_markup={"inline_keyboard": [list(PAYMENT_CONFIRM_ROW)]},
+                    )
                     return make_response("OK")
                 if single_active:
                     self.payment_reminder.confirm_payment(chat_id)
@@ -174,7 +186,11 @@ class TelegramWebhook(Resource):
             current_seat = self.storage.get_current_seat_index(chat_id)
             if current_seat is not None:  # Random seating in progress
                 if not payment_confirmed:
-                    self.telegram.send_message(chat_id, "결제를 마친 경우에만 ‘결제완료’를 입력해 주세요.")
+                    self.telegram.send_message(
+                        chat_id,
+                        "결제를 마친 경우에만 아래 [✅ 결제완료] 버튼을 눌러 주세요.",
+                        reply_markup={"inline_keyboard": [list(PAYMENT_CONFIRM_ROW)]},
+                    )
                     return make_response("OK")
                 logger.info(f"Payment confirmed for seat {current_seat} by user message, chat_id={chat_id}")
 
@@ -193,6 +209,14 @@ class TelegramWebhook(Resource):
                     f"다음 좌석 예약을 시작합니다..."
                 )
 
+                return make_response("OK")
+
+            # Gracefully ignore stale payment confirmation button taps
+            if text == PAYMENT_CONFIRM_CALLBACK:
+                self.telegram.send_message(
+                    chat_id,
+                    "이미 결제 완료 처리되었거나 확인 대기 중인 결제가 없습니다."
+                )
                 return make_response("OK")
 
             # Check if waiting for admin password (takes priority over everything)
@@ -273,7 +297,8 @@ class TelegramWebhook(Resource):
                                    f"{params.dep_time[:2]}:{params.dep_time[2:4]} 이후 · {params.passenger_count}명")
                 except Exception as exc:
                     logger.warning("Optional journey unavailable (%s)", type(exc).__name__)
-            markup = {"inline_keyboard": link_rows(journey)}
+            needs_payment_confirm = status in ("0", "2")
+            markup = {"inline_keyboard": link_rows(journey, confirm_payment=needs_payment_confirm)}
             trip_id = request.args.get("tripId")
             if trip_id and status in ("0", "2"):
                 try:
@@ -281,6 +306,7 @@ class TelegramWebhook(Resource):
                     trip = next((i for _, i in alerts.entries(chat_id) if i["id"] == trip_id), None)
                     if trip:
                         markup = alerts.keyboard(trip)
+                        markup["inline_keyboard"] = [list(PAYMENT_CONFIRM_ROW)] + markup["inline_keyboard"]
                 except Exception:
                     logger.exception("Optional trip buttons unavailable")
             self.telegram.send_message(chat_id, msg, reply_markup=markup)

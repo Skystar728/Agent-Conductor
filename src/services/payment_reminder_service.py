@@ -272,7 +272,7 @@ class PaymentReminderService:
     def _send_reminder(self, chat_id: int, minutes: int, seconds: int) -> None:
         """Send a payment reminder message."""
         message = MessageTemplates.payment_reminder(minutes, seconds)
-        self.telegram.send_message(chat_id, message, reply_markup={"inline_keyboard": link_rows()})
+        self.telegram.send_message(chat_id, message, reply_markup={"inline_keyboard": link_rows(confirm_payment=True)})
         logger.debug(f"Sent payment reminder to chat_id={chat_id}, remaining={minutes}m {seconds}s")
 
     def _send_completion_message(self, chat_id: int) -> None:

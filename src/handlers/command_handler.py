@@ -4,7 +4,7 @@ from typing import Optional
 
 from config.settings import settings
 from services.waitlist import Waitlist
-from services.trip_alerts import TripAlerts, link_rows
+from services.trip_alerts import PAYMENT_CONFIRM_ROW, TripAlerts, link_rows
 from models.deadlines import deadline_text
 from models import UserSession, UserProgress, UserCredentials
 from storage.base import StorageInterface
@@ -63,8 +63,9 @@ class CommandHandler:
         if ((pending and pending.reminder_active is True) or
                 (multi and multi.should_show_reminder() is True)):
             self.telegram.send_message(
-                chat_id, "결제 확인을 기다리는 여정이 있습니다. /status 로 확인한 뒤 결제했다면 ‘결제완료’를 입력하세요. "
-                "알림과 탐색만 중단하려면 /cancel 을 입력하세요."
+                chat_id, "결제 확인을 기다리는 여정이 있습니다. /status 로 확인한 뒤 결제했다면 아래 [✅ 결제완료] 버튼을 눌러 주세요. "
+                "알림과 탐색만 중단하려면 /cancel 을 입력하세요.",
+                reply_markup={"inline_keyboard": [list(PAYMENT_CONFIRM_ROW)]},
             )
             return
 
@@ -177,7 +178,12 @@ class CommandHandler:
         if trips:
             status_message += "\n\n출발·도착 알림 (예정 시각)\n" + trips
         user_res = self.storage.get_running_reservation(chat_id)
-        markup = {"inline_keyboard": [[{"text": "출발·도착 알림 관리", "callback_data": "/trip"}]] + link_rows()}
+        has_pending_payment = bool(
+            (payment and payment.reminder_active and not payment.completed)
+            or (multi and multi.should_show_reminder())
+        )
+        rows = [[{"text": "출발·도착 알림 관리", "callback_data": "/trip"}]] + link_rows(confirm_payment=has_pending_payment)
+        markup = {"inline_keyboard": rows}
         if not user_res:
             markup["inline_keyboard"].append([{"text": "🚀 새 여정 시작 (/start)", "callback_data": "/start"}])
         self.telegram.send_message(chat_id, status_message, reply_markup=markup)

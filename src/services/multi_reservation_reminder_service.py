@@ -117,7 +117,7 @@ class MultiReservationReminderService:
 
                 # Generate and send reminder message
                 message = self._generate_reminder_message(status)
-                self.telegram.send_message(chat_id, message, reply_markup={"inline_keyboard": link_rows()})
+                self.telegram.send_message(chat_id, message, reply_markup={"inline_keyboard": link_rows(confirm_payment=True)})
 
                 # Wait before next reminder
                 urgent = status.get_most_urgent_reservation()
@@ -205,7 +205,7 @@ class MultiReservationReminderService:
         lines.append(f"\n📊 현황: 대기 {pending_count}개 | 완료 {paid_count}개 | 만료 {expired_count}개")
 
         if pending_count > 0:
-            lines.append(f"\n💡 결제 후 ‘결제완료’를 입력하면 알림이 중단됩니다.")
+            lines.append(f"\n💡 결제 후 아래 [✅ 결제완료] 버튼을 누르면 알림이 중단됩니다.")
             lines.append(f"📱 스마트폰: '코레일톡' 앱 ➡️ 하단 [승차권 확인/장바구니]")
             lines.append(f"🌐 웹 결제: {settings.KORAIL_PAYMENT_URL}")
 

@@ -147,6 +147,36 @@ class TestTelegramWebhook:
         self.client.post("/telebot", json={"message": {"chat": {"id": 7}, "text": "아직 결제 안 했어요"}})
         self.payment_reminder.confirm_payment.assert_not_called()
         assert self.storage.get_payment_status(7).reminder_active
+        rows = self.telegram.send_message.call_args.kwargs["reply_markup"]["inline_keyboard"]
+        assert rows[0][0]["callback_data"] == "PAYMENT_CONFIRMED"
+
+    def test_payment_confirm_inline_button_confirms_payment(self):
+        chat_id = 12345
+        self.storage.save_payment_status(PaymentStatus(chat_id=chat_id, completed=False, reminder_active=True))
+        payload = {
+            "callback_query": {
+                "id": "cb-pay-1",
+                "message": {"chat": {"id": chat_id}},
+                "data": "PAYMENT_CONFIRMED",
+            }
+        }
+        response = self.client.post("/telebot", json=payload)
+        assert response.status_code == 200
+        self.telegram.answer_callback_query.assert_called_once_with("cb-pay-1")
+        self.payment_reminder.confirm_payment.assert_called_once_with(chat_id)
+
+    def test_stale_payment_confirm_button_is_handled_gracefully(self):
+        payload = {
+            "callback_query": {
+                "id": "cb-pay-2",
+                "message": {"chat": {"id": 99999}},
+                "data": "PAYMENT_CONFIRMED",
+            }
+        }
+        response = self.client.post("/telebot", json=payload)
+        assert response.status_code == 200
+        self.payment_reminder.confirm_payment.assert_not_called()
+        assert "이미 결제 완료" in self.telegram.send_message.call_args[0][1]
 
     @freeze_time("2026-12-31 14:55:00")
     def test_callback_preserves_pnr_and_clears_session_credentials(self):
@@ -158,6 +188,8 @@ class TestTelegramWebhook:
             self.client.get("/telebot", query_string={
                 "chatId": "7", "msg": "예약 성공", "status": "0", "reservationId": "00123", "buyLimitDate": "20261231", "buyLimitTime": "235900",
             })
+            rows = self.telegram.send_message.call_args.kwargs["reply_markup"]["inline_keyboard"]
+            assert rows[0][0] == {"text": "✅ 결제완료", "callback_data": "PAYMENT_CONFIRMED"}
             status = self.storage.get_payment_status(7)
             assert status.reservation_id == "00123"
             assert status.deadline.isoformat() == "2026-12-31T23:59:00+09:00"
