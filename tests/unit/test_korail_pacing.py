@@ -1,9 +1,10 @@
+import pytest
 from unittest.mock import Mock
 
 from requests.exceptions import ConnectionError
 
 from config.settings import settings
-from services.korail_service import KorailService
+from services.korail_service import DuplicateReservationError, KorailService, ReservationOutcomeUnknown
 
 
 class Http403Error(Exception):
@@ -75,35 +76,45 @@ def test_normal_sleep_uses_configured_jitter(monkeypatch) -> None:
     )
 
 
-def test_stepped_waf_circuit_breaker_rotates_session_and_logs_out(monkeypatch) -> None:
-    korail = BlockedKorail()
+@pytest.mark.parametrize("error", [Http403Error("maintenance"), RuntimeError("code: -2000")])
+def test_denial_is_terminal_without_remote_logout_or_relogin(error):
+    korail = Mock()
+    korail.search_train.side_effect = error
     service = logged_in_service(korail)
-    relogin_mock = Mock(return_value=True)
-    monkeypatch.setattr(service, "_relogin", relogin_mock)
-
-    # 1st WAF block -> 15 min cooldown (900s), session stays logged in
+    service._relogin = Mock()
     assert search(service) == []
-    assert service.get_sleep_interval() == settings.WAF_COOLDOWN_SCHEDULE[0]
-    assert service.is_waf_max_exceeded() is False
-    assert service.is_logged_in is True
-
-    # 2nd WAF block -> rotates session via _relogin() before probe, escalates to 30 min (1800s)
     assert search(service) == []
-    assert relogin_mock.call_count == 1
-    assert service.get_sleep_interval() == settings.WAF_COOLDOWN_SCHEDULE[1]
-    assert service.is_waf_max_exceeded() is False
-    assert service.is_logged_in is True
+    assert service.is_waf_max_exceeded()
+    assert not service.is_logged_in
+    assert service._username is service._password is None
+    assert service.reserve_train(Mock()) is None
+    korail.search_train.assert_called_once()
+    korail.reserve.assert_not_called()
+    korail.logout.assert_not_called()
+    korail.close.assert_called_once()
+    service._relogin.assert_not_called()
 
-    # 3rd WAF block (WAF_MAX_CONSECUTIVE_BLOCKS=3) -> logs out and clears local session
-    assert search(service) == []
-    assert relogin_mock.call_count == 2
-    assert korail.logout_calls == 1
-    assert service.is_waf_max_exceeded() is True
-    assert service.is_logged_in is False
-    assert service._korail_instance is None
-    assert service._username is None
-    assert service._password is None
-    assert "-2000" in service.last_waf_error
+
+@pytest.mark.parametrize("strategy", ["random", "consecutive"])
+@pytest.mark.parametrize("during_reserve", [False, True])
+def test_first_denial_stops_loop_without_sleep(monkeypatch, strategy, during_reserve):
+    client = Mock()
+    service = logged_in_service(client)
+    sleep = Mock()
+    monkeypatch.setattr("services.korail_service.time.sleep", sleep)
+    if during_reserve:
+        service.search_trains = Mock(return_value=[Mock(), Mock()])
+        client.reserve.side_effect = Http403Error()
+    else:
+        client.search_train.side_effect = Http403Error()
+    assert service.search_and_reserve_loop(
+        "20991231", "서울", "부산", seat_strategy=strategy, max_attempts=2
+    ) is None
+    assert service.is_waf_max_exceeded()
+    assert client.reserve.call_count == int(during_reserve)
+    assert client.search_train.call_count == int(not during_reserve)
+    client.cancel.assert_not_called()
+    sleep.assert_not_called()
 
 
 def test_unknown_error_is_forwarded_to_llm_listener() -> None:
@@ -219,16 +230,17 @@ def test_micro_break_pauses_at_configured_attempt_interval(monkeypatch) -> None:
     sleep_mock.assert_called_once_with(75.0)
 
 
-def test_cancel_reservations_invokes_korail_cancel() -> None:
-    korail = Mock()
-    service = logged_in_service(korail)
-    rsv1, rsv2 = Mock(rsv_id="R1"), Mock(rsv_id="R2")
-
-    service._cancel_reservations([rsv1, rsv2])
-
-    assert korail.cancel.call_count == 2
-    korail.cancel.assert_any_call(rsv1)
-    korail.cancel.assert_any_call(rsv2)
+def test_partial_reservations_survive_search_stop(monkeypatch):
+    client = Mock()
+    service = logged_in_service(client)
+    service.search_trains = Mock(return_value=[Mock()])
+    client.reserve.side_effect = [Mock(rsv_id="R1"), Http403Error()]
+    monkeypatch.setattr("services.korail_service.time.sleep", Mock())
+    assert service.search_and_reserve_loop(
+        "20991231", "서울", "부산", passenger_count=2, seat_strategy="random", max_attempts=2
+    ) is None
+    assert client.reserve.call_count == 2
+    client.cancel.assert_not_called()
 
 
 def test_extract_departure_time_prefers_dep_time_attribute() -> None:
@@ -286,3 +298,63 @@ def test_adaptive_pacing_scales_with_departure_proximity() -> None:
     )
 
 
+
+
+@pytest.mark.parametrize("refresh", [True, False])
+def test_login_denial_is_terminal(refresh):
+    service = logged_in_service(Mock()) if refresh else KorailService()
+    client = Mock()
+    client.login.side_effect = Http403Error()
+    service._create_korail_instance = Mock(return_value=client)
+    assert not (service._relogin() if refresh else service.login("user", "pw"))
+    assert service.is_waf_max_exceeded()
+    assert search(service) == []
+    assert not service.login("user", "pw")
+    client.login.assert_called_once()
+    client.search_train.assert_not_called()
+    client.close.assert_called_once()
+
+
+def test_background_random_worker_stops_at_first_reservation_denial(monkeypatch):
+    from telegramBot.telebotBackProcess import BackgroundReservationProcess
+
+    process = Mock(dep_date="20991231", passenger_count=2)
+    client = Mock()
+    client.reserve.side_effect = Http403Error()
+    process.korail = logged_in_service(client)
+    process.korail.search_trains = Mock(return_value=[Mock(), Mock()])
+    sleep = Mock()
+    monkeypatch.setattr("telegramBot.telebotBackProcess.time.sleep", sleep)
+    assert BackgroundReservationProcess._reserve_single_seat_random(process, 0) is None
+    client.reserve.assert_called_once()
+    sleep.assert_not_called()
+
+
+def test_denial_reports_only_stage_and_codes():
+    client = Mock()
+    client.search_train.side_effect = Http403Error("-2000 password=secret")
+    service = logged_in_service(client)
+    assert search(service) == []
+    assert service.last_waf_error == "열차 조회 · HTTP 403 / -2000"
+    client.close.assert_called_once()
+
+
+@pytest.mark.parametrize("strategy", ["random", "consecutive"])
+@pytest.mark.parametrize("error, expected", [
+    (RuntimeError("WRR800029"), DuplicateReservationError),
+    (TimeoutError("lost response"), ReservationOutcomeUnknown),
+    (None, ReservationOutcomeUnknown),
+])
+def test_unconfirmed_reservation_stops_before_next_train(monkeypatch, strategy, error, expected):
+    client = Mock()
+    client.reserve.side_effect = error
+    client.reserve.return_value = None
+    service = logged_in_service(client)
+    service.search_trains = Mock(return_value=[Mock(), Mock()])
+    sleep = Mock()
+    monkeypatch.setattr("services.korail_service.time.sleep", sleep)
+    with pytest.raises(expected):
+        service.search_and_reserve_loop("20991231", "서울", "부산", seat_strategy=strategy, max_attempts=2)
+    client.reserve.assert_called_once()
+    client.cancel.assert_not_called()
+    sleep.assert_not_called()

@@ -640,6 +640,10 @@ class ConversationHandler:
         current_res = self.storage.get_running_reservation(chat_id)
         params = current_res.search_params if (current_res and current_res.search_params) else session.search_params
 
+        # Compare the same canonical train types returned by the natural-language parser.
+        def train_type_slot(value):
+            return "FLAGSHIP" if any(t in str(value).upper() for t in ("KTX", "FLAGSHIP")) else "ENTRY"
+
         current_slots = {}
         if params:
             current_slots = {
@@ -648,7 +652,7 @@ class ConversationHandler:
                 "dep_date": params.dep_date,
                 "dep_time": params.dep_time[:4] if params.dep_time else "0000",
                 "max_dep_time": params.max_dep_time if params.max_dep_time else "2400",
-                "train_type": "KTX" if "KTX" in str(params.train_type).upper() else "ALL",
+                "train_type": train_type_slot(params.train_type),
                 "reserve_option": "SPECIAL_FIRST" if "SPECIAL" in str(params.special_option).upper() else "GENERAL_FIRST",
                 "passenger_count": params.passenger_count,
                 "seat_strategy": "2" if params.seat_strategy == "random" else "1",
@@ -661,7 +665,7 @@ class ConversationHandler:
                 "dep_date": info.get("depDate"),
                 "dep_time": info.get("depTime", "0000")[:4] if info.get("depTime") else "0000",
                 "max_dep_time": info.get("maxDepTime", "2400"),
-                "train_type": "KTX" if "KTX" in str(info.get("trainType", "")).upper() else "ALL",
+                "train_type": train_type_slot(info.get("trainType") or info.get("trainTypeShow")),
                 "reserve_option": "SPECIAL_FIRST" if "SPECIAL" in str(info.get("specialInfo", "")).upper() else "GENERAL_FIRST",
                 "passenger_count": info.get("passengerCount", 1),
                 "seat_strategy": "2" if info.get("seatStrategy") == "random" else "1",

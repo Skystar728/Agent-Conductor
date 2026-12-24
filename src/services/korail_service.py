@@ -33,17 +33,13 @@ class TrainService:
         self._last_error_log_time: float = 0
         self._error_repeat_count: int = 0
         self._traffic_congestion_count: int = 0
-        self._waf_block_count: int = 0
-        self._last_waf_error: str = ""
-        self._last_waf_cooldown_seconds: int = settings.WAF_COOLDOWN_SECONDS
-        self._waf_needs_fresh_session: bool = False
+        self._last_waf_error = ""
         self._expired_departure: bool = False
         self._target_dep_date: Optional[str] = None
         self._target_dep_time: Optional[str] = None
         self._in_maintenance: bool = False
         self._maintenance_notified: bool = False
         self.error_listener = None
-        self.waf_block_listener = None
         self.maintenance_listener = None
 
         # Log class methods to verify correct version is loaded
@@ -89,12 +85,9 @@ class TrainService:
         return getattr(getattr(error, 'response', None), 'status_code', None)
 
     def _is_waf_block_error(self, e: Exception, err_str: str) -> bool:
-        """Check if an error indicates a WAF / DynaPath / rate limit block."""
-        err_type = type(e).__name__
-        # 1. KeyError 'strResult' occurs when server returns WAF 403 or non-standard JSON without strResult
-        if err_type == 'KeyError' and 'strResult' in err_str:
+        """Detect terminal access restrictions separately from transient congestion."""
+        if str(self._get_status_code(e)) == "403" or str(getattr(e, "code", "")) == "-2000":
             return True
-        # 2. Known WAF / DynaPath / app-version gate text or codes in error message
         waf_keywords = [
             "code: -2000",
             "-2000",
@@ -111,16 +104,31 @@ class TrainService:
             "안정적인 환경",
             "미허가 도구",
             "DynaPath",
-            "RemoteDisconnected",
-            "Connection aborted",
-            "Remote end closed connection without response",
             "403 Forbidden",
             "Forbidden"
         ]
-        if any(kw in err_str for kw in waf_keywords):
-            return True
-        # 3. HTTP status code 403 on exception if available
-        return self._get_status_code(e) == 403
+        return any(kw in err_str for kw in waf_keywords) or "HTTP 403" in err_str
+
+    def _stop_on_denial(self, error: Exception, stage: str) -> bool:
+        if not self._is_waf_block_error(error, str(error)):
+            return False
+        codes = []
+        if str(self._get_status_code(error)) == "403" or "HTTP 403" in str(error):
+            codes.append("HTTP 403")
+        if str(getattr(error, "code", "")) == "-2000" or "-2000" in str(error):
+            codes.append("-2000")
+        self._last_waf_error = stage + " · " + (" / ".join(codes) or "접근 제한")
+        self._in_maintenance = False
+        self._logged_in = False
+        self._username = self._password = None
+        client, self._korail_instance = self._korail_instance, None
+        if client is not None and hasattr(client, "close"):
+            try:
+                client.close()
+            except Exception:
+                logger.warning("Failed to close local client after access denial")
+        logger.warning("Korail request stopped without retry (%s)", self._last_waf_error)
+        return True
 
     def _is_rate_limit_error(self, e: Exception, err_str: str) -> bool:
         """Check if an error indicates rate limiting (HTTP 429) or transient retry requests."""
@@ -131,8 +139,10 @@ class TrainService:
         rate_limit_keywords = [
             "429",
             "Too Many Requests",
+            "BT001",
             "BT019",
             "BT023",
+            "BT027",
             "잠시 후 다시 시도",
             "잠시 뒤 다시 시도",
             "잠시 후 이용",
@@ -172,16 +182,8 @@ class TrainService:
         return self._in_maintenance
 
     def is_waf_max_exceeded(self) -> bool:
-        """Check if consecutive WAF blocks reached or exceeded maximum allowed threshold."""
-        return self._waf_block_count >= settings.WAF_MAX_CONSECUTIVE_BLOCKS
-
-    def get_waf_cooldown_seconds(self, block_count: int) -> float:
-        """Return stepped WAF cooldown duration (e.g. 15m -> 30m) for the given block count."""
-        schedule = getattr(settings, 'WAF_COOLDOWN_SCHEDULE', None)
-        if schedule:
-            idx = max(0, min(block_count - 1, len(schedule) - 1))
-            return float(schedule[idx])
-        return float(settings.WAF_COOLDOWN_SECONDS)
+        """An access denial is terminal for this job."""
+        return bool(self._last_waf_error)
 
     def is_departure_expired(self) -> bool:
         """Check if search stopped because the target departure window already passed."""
@@ -277,6 +279,8 @@ class TrainService:
             True if login successful, False otherwise
         """
         try:
+            if self.is_waf_max_exceeded():
+                return False
             self._korail_instance = self._create_korail_instance(username, password)
             self._logged_in = self._korail_instance.login()
 
@@ -301,6 +305,8 @@ class TrainService:
 
             return self._logged_in
         except Exception as e:
+            if self._stop_on_denial(e, "로그인"):
+                return False
             err_str = str(e)
             if self._is_maintenance_error(e, err_str):
                 self._in_maintenance = True
@@ -346,6 +352,8 @@ class TrainService:
                 self._logged_in = False
             return self._logged_in
         except Exception as e:
+            if self._stop_on_denial(e, "재로그인"):
+                return False
             err_str = str(e)
             if self._is_maintenance_error(e, err_str):
                 self._in_maintenance = True
@@ -392,11 +400,8 @@ class TrainService:
         Raises:
             ValueError: If not logged in
         """
-        # After a WAF cooldown, rotate to a fresh session + synthetic device_id before probing
-        if self._waf_needs_fresh_session and self._username and self._password:
-            logger.info("🔄 [WAF 복구 프로브] 새 세션/기기 ID로 재로그인 후 탐색을 재시도합니다...")
-            self._waf_needs_fresh_session = False
-            self._relogin()
+        if self.is_waf_max_exceeded():
+            return []
 
         if not self._logged_in or not self._korail_instance:
             if self._in_maintenance:
@@ -418,6 +423,8 @@ class TrainService:
                 # Attempt relogin if credentials exist
                 if self._username and self._password:
                     if not self._relogin():
+                        if self.is_waf_max_exceeded():
+                            return []
                         if self._in_maintenance:
                             probe_interval = random.uniform(
                                 settings.MAINTENANCE_CHECK_MIN_INTERVAL,
@@ -497,8 +504,6 @@ class TrainService:
                 logger.info(f"🟢 코레일 정상 응답 복구! 트래픽 지연 카운트 초기화 및 초고속 모드로 복귀합니다.")
                 self._traffic_congestion_count = 0
 
-            self._waf_block_count = 0
-            self._last_waf_error = ""
             if self._in_maintenance:
                 self._in_maintenance = False
                 self._maintenance_notified = False
@@ -519,8 +524,6 @@ class TrainService:
 
         except NoResultsError:
             # NoResultsError is also a valid API response (no trains on schedule)
-            self._waf_block_count = 0
-            self._last_waf_error = ""
             if self._in_maintenance:
                 self._in_maintenance = False
                 self._maintenance_notified = False
@@ -539,10 +542,14 @@ class TrainService:
                 logger.debug(f"No trains found for search criteria (NoResultsError)")
             return []
         except Exception as e:
-            if type(e).__name__ == 'NeedToLoginError':
+            if self._stop_on_denial(e, "열차 조회"):
+                return []
+            if type(e).__name__ == 'NeedToLoginError' or "P058" in str(e):
                 logger.debug(f"🔒 Session expired during search, re-logging in: {e}")
                 if self._relogin():
                     return []  # Will retry on next loop iteration
+                elif self.is_waf_max_exceeded():
+                    return []
                 elif self._in_maintenance:
                     probe_interval = random.uniform(
                         settings.MAINTENANCE_CHECK_MIN_INTERVAL,
@@ -578,33 +585,6 @@ class TrainService:
                             self.maintenance_listener(True, first_line)
                         except Exception as m_err:
                             logger.error(f"Error in maintenance_listener: {m_err}")
-                return []
-
-            # 1. Check for WAF / DynaPath / Rate limit block error
-            if self._is_waf_block_error(e, err_str):
-                self._waf_block_count += 1
-                self._last_waf_error = f"{err_type}: {first_line}"[:1000]
-                cooldown_sec = self.get_waf_cooldown_seconds(self._waf_block_count)
-                self._last_waf_cooldown_seconds = int(cooldown_sec)
-                self._current_search_interval = float(cooldown_sec)
-                self._waf_needs_fresh_session = True
-                if self.is_waf_max_exceeded():
-                    logger.error(
-                        f"🛑 [WAF 차단 지속] 누적 {self._waf_block_count}회 감지로 "
-                        f"코레일 세션을 폐기하고 탐색을 종료합니다. (원인: {first_line})"
-                    )
-                    self.logout()
-                else:
-                    logger.warning(
-                        f"🚨 [WAF 차단 감지] 코레일 방화벽(DynaPath/403) 제한 감지! "
-                        f"(누적 {self._waf_block_count}회) {int(cooldown_sec)}초({int(cooldown_sec) // 60}분) 동안 "
-                        f"탐색을 일시 중단합니다. (원인: {first_line})"
-                    )
-                if self.waf_block_listener:
-                    try:
-                        self.waf_block_listener(err_str, self._waf_block_count)
-                    except Exception as listener_err:
-                        logger.error(f"Error in waf_block_listener: {listener_err}")
                 return []
 
             # 2. Check for Rate Limit (429) or temporary congestion ("잠시 후 다시 시도") -> 10s cooldown
@@ -669,13 +649,13 @@ class TrainService:
 
         Returns:
             Reservation object if successful, None otherwise
-            Returns "DUPLICATE" string if duplicate reservation detected
+
+        Raises:
+            DuplicateReservationError: Stop and let the user review an existing booking.
+            ReservationOutcomeUnknown: No definitive result was received.
         """
-        # After a WAF cooldown, rotate to a fresh session + synthetic device_id before probing
-        if self._waf_needs_fresh_session and self._username and self._password:
-            logger.info("🔄 [WAF 복구 프로브] 새 세션/기기 ID로 재로그인 후 탐색을 재시도합니다...")
-            self._waf_needs_fresh_session = False
-            self._relogin()
+        if self.is_waf_max_exceeded():
+            return None
 
         if not self._logged_in or not self._korail_instance:
             raise ValueError("Must login before reserving")
@@ -692,41 +672,24 @@ class TrainService:
             reservation = self._korail_instance.reserve(train, passengers=passengers, option=option)
 
             if reservation:
-                logger.info(f"🎉 RESERVATION SUCCESS!")
-                logger.info(f"  Reservation details: {reservation}")
-                if hasattr(reservation, 'rsv_id'):
-                    logger.info(f"  Reservation ID: {reservation.rsv_id}")
+                logger.info("Reservation completed")
                 return reservation
-            else:
-                logger.debug(f"Reservation returned None (no seats available)")
-                return None
 
         except SoldOutError as e:
             logger.debug(f"Train sold out during reservation attempt: {train}")
             return None
         except Exception as e:
+            if self._stop_on_denial(e, "예약 요청"):
+                return None
             error_msg = str(e)
-            error_type = type(e).__name__
+            if (str(getattr(e, "code", "")) == "WRR800029"
+                    or any(token in error_msg for token in ("동일한 예약 내역", "예약된 동일한 열차", "WRR800029"))):
+                raise DuplicateReservationError("기존 예약 확인 필요") from None
 
-            # Check for duplicate reservation error
-            if "동일한 예약 내역" in error_msg or "WRR800029" in error_msg:
-                # Return special value instead of raising exception
-                logger.warning(f"⚠️ Duplicate reservation detected - will continue searching")
-                logger.warning(f"  Error: {error_msg}")
-                return "DUPLICATE"
+            logger.warning("Reservation outcome unknown (%s)", type(e).__name__)
 
-            if error_type == 'NeedToLoginError':
-                logger.debug(f"🔒 Session expired during reservation, re-logging in: {error_msg}")
-                if self._relogin():
-                    return None  # Will retry on next loop iteration
-                else:
-                    raise
-
-            logger.error(f"❌ Reservation error ({error_type}): {error_msg}")
-            logger.error(f"  Train: {train}")
-            logger.error(f"  Option: {option}")
-            logger.error(f"  Full traceback:", exc_info=True)
-            return None
+        # A missing response can follow a successful write. Never repeat it.
+        raise ReservationOutcomeUnknown("예약 결과 확인 필요") from None
 
     def search_and_reserve_loop(
         self,
@@ -798,7 +761,6 @@ class TrainService:
     ):
         """Reserve seats consecutively (together)."""
         attempts = 0
-        duplicate_notified = False
         last_heartbeat_time = time.time()
 
         logger.info(f"🔄 Starting consecutive seat search loop (passengers={passenger_count})")
@@ -853,17 +815,9 @@ class TrainService:
                 logger.debug(f"🚂 Trying train {idx}/{len(trains)}")
                 reservation = self.reserve_train(train, option=reserve_option, passenger_count=passenger_count)
 
-                if reservation == "DUPLICATE":
-                    # Duplicate reservation detected
-                    if not duplicate_notified:
-                        # First time - raise exception to notify user once
-                        duplicate_notified = True
-                        logger.warning("⚠️ First duplicate detection - notifying user")
-                        raise DuplicateReservationError("동일한 예약 내역이 존재합니다")
-                    else:
-                        # Already notified - just log and continue
-                        logger.debug("Duplicate reservation still exists, continuing search...")
-                elif reservation:
+                if self.is_waf_max_exceeded():
+                    return None
+                if reservation:
                     logger.info(f"🎉 CONSECUTIVE RESERVATION SUCCESS after {attempts} attempts!")
                     return reservation
                 else:
@@ -890,7 +844,6 @@ class TrainService:
         attempts = 0
         reservations = []
         target_count = passenger_count
-        duplicate_notified = False
         last_heartbeat_time = time.time()
 
         logger.info(f"Random seating: will reserve {target_count} individual tickets")
@@ -901,7 +854,6 @@ class TrainService:
                     f"⏰ Target departure window ({dep_date} ~ {max_dep_time} KST) has passed. Stopping random search."
                 )
                 self._expired_departure = True
-                self._cancel_reservations(reservations)
                 return None
 
             attempts += 1
@@ -916,8 +868,6 @@ class TrainService:
 
             if max_attempts and attempts > max_attempts:
                 logger.warning(f"Reached max attempts ({max_attempts}), stopping")
-                # Cancel any partial reservations
-                self._cancel_reservations(reservations)
                 return None
 
             is_summary = (attempts % 60 == 0)
@@ -934,8 +884,7 @@ class TrainService:
                 if is_summary:
                     logger.debug(f"📊 Attempt #{attempts}: no trains found, retrying...")
                 if self.is_waf_max_exceeded():
-                    logger.warning("🛑 Stopping random reservation loop due to persistent WAF block")
-                    self._cancel_reservations(reservations)
+                    logger.warning("Stopping random reservation loop after access denial")
                     return None
                 if not self._maybe_take_micro_break(attempts):
                     time.sleep(self.get_sleep_interval())
@@ -952,17 +901,9 @@ class TrainService:
                 # Reserve one seat at a time
                 reservation = self.reserve_train(train, option=reserve_option, passenger_count=1)
 
-                if reservation == "DUPLICATE":
-                    # Duplicate reservation detected
-                    if not duplicate_notified:
-                        # First time - raise exception to notify user once
-                        duplicate_notified = True
-                        logger.warning("First duplicate detection - notifying user")
-                        raise DuplicateReservationError("동일한 예약 내역이 존재합니다")
-                    else:
-                        # Already notified - just log and continue
-                        logger.debug("Duplicate reservation still exists, continuing search...")
-                elif reservation:
+                if self.is_waf_max_exceeded():
+                    return None
+                if reservation:
                     reservations.append(reservation)
                     current_count = len(reservations)
                     logger.info(
@@ -998,22 +939,6 @@ class TrainService:
 
         return reservations[0] if reservations else None
 
-    def _cancel_reservations(self, reservations: List) -> None:
-        """Cancel a list of reservations (cleanup for failed random allocation)."""
-        if not reservations:
-            return
-
-        logger.warning(f"Cancelling {len(reservations)} partial reservations...")
-        for reservation in reservations:
-            try:
-                if self._korail_instance is not None and hasattr(self._korail_instance, 'cancel'):
-                    self._korail_instance.cancel(reservation)
-                    logger.info(f"Cancelled partial reservation: {reservation}")
-                else:
-                    logger.warning(f"No Korail client available to cancel reservation: {reservation}")
-            except Exception as e:
-                logger.error(f"Failed to cancel reservation {reservation}: {e}")
-
     def _extract_departure_time(self, train) -> int:
         """
         Extract departure time from train object as HHMM integer.
@@ -1048,9 +973,9 @@ class TrainService:
     def last_waf_error(self) -> str:
         return self._last_waf_error
 
-    @property
-    def last_waf_cooldown_seconds(self) -> int:
-        return self._last_waf_cooldown_seconds
+
+class ReservationOutcomeUnknown(Exception):
+    """The request may have succeeded, so manual review is required."""
 
 
 class DuplicateReservationError(Exception):

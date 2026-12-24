@@ -62,6 +62,7 @@ class TestNaturalLanguageReservation(unittest.TestCase):
             self.assertEqual(result["train_type"], "FLAGSHIP")
             self.assertEqual(result["missing_slots"], [])
 
+    @patch("services.ai_agent_service.settings.LLM_API_KEY", "mock-only")
     def test_parse_partial_slots_detects_missing(self):
         """Test partial inputs correctly identify missing slots."""
         mock_llm_json = {

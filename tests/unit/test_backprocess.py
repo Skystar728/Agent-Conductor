@@ -4,7 +4,9 @@ import importlib.util
 import sys
 import types
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import pytest
 
 
 def _load_background_process_module():
@@ -36,6 +38,7 @@ def _load_background_process_module():
         setattr(services, name, type(name, (), {}))
 
     korail_service = types.ModuleType("services.korail_service")
+    korail_service.ReservationOutcomeUnknown = type("ReservationOutcomeUnknown", (Exception,), {})
     korail_service.DuplicateReservationError = type(
         "DuplicateReservationError", (Exception,), {}
     )
@@ -106,3 +109,29 @@ def test_parse_reserve_option_defaults_unknown_values():
     """Unknown reserve-option strings retain the general-first default."""
     process = _new_process()
     assert process._parse_reserve_option("unknown-option") == "GENERAL_FIRST"
+
+
+@pytest.mark.parametrize("strategy", ["consecutive", "random"])
+@pytest.mark.parametrize("error", ["DuplicateReservationError", "ReservationOutcomeUnknown"])
+def test_worker_sends_one_review_callback(strategy, error):
+    module = _load_background_process_module()
+    process = module.BackgroundReservationProcess.__new__(module.BackgroundReservationProcess)
+    process.username = process.password = "test"
+    process.dep_date, process.dep_time, process.max_dep_time = "20991231", "080000", "1200"
+    process.src_locate, process.dst_locate = "서울", "부산"
+    process.train_type, process.reserve_option = "KTX", "GENERAL_FIRST"
+    process.seat_strategy, process.passenger_count = strategy, 2
+    process.korail = Mock()
+    process.korail.login.return_value = True
+    process._send_callback = Mock()
+    process._reserve_single_seat_random = Mock()
+    attempt = (process._reserve_single_seat_random if strategy == "random"
+               else process.korail.search_and_reserve_loop)
+    attempt.side_effect = getattr(module, error)("sensitive")
+    process.run()
+    attempt.assert_called_once()
+    process._send_callback.assert_called_once()
+    callback = process._send_callback.call_args
+    assert callback.kwargs["status"] == 3
+    assert "예약 조회·결제" in callback.args[0]
+    assert "sensitive" not in callback.args[0]

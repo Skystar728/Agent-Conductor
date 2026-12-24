@@ -18,12 +18,14 @@ src_dir = os.path.dirname(script_dir)
 sys.path.insert(0, src_dir)
 
 from config.settings import settings
+from models.deadlines import reservation_deadline, deadline_text, now_kst, seconds_left
 from storage.redis import RedisStorage
+from services.trip_alerts import TripAlerts, reservation_schedule
 from services import (
     TrainService, KorailService, TelegramService, PaymentReminderService,
     MultiReservationReminderService, AIAgentService
 )
-from services.korail_service import DuplicateReservationError
+from services.korail_service import DuplicateReservationError, ReservationOutcomeUnknown
 from models import MultiReservationStatus, SingleReservationInfo, ReservationPaymentStatus
 from utils.logger import get_logger, LoggerFactory
 
@@ -70,7 +72,6 @@ class BackgroundReservationProcess:
         self.korail = self.train  # Backward compatibility
         self.ai_agent = AIAgentService(self.storage)
         self.train.error_listener = self._on_korail_error
-        self.train.waf_block_listener = self._on_waf_block
         self.train.maintenance_listener = self._on_maintenance
 
         # Stage 2 Security: If password was hidden with __REDIS__, load securely from storage
@@ -131,10 +132,13 @@ class BackgroundReservationProcess:
     def run(self):
         """Run the reservation process."""
         try:
-            logger.info(f"Logging in as {self.username}...")
+            logger.info("Logging in to Korail")
 
             # Login
             if not self.korail.login(self.username, self.password):
+                if self.korail.is_waf_max_exceeded():
+                    self._notify_access_denied()
+                    return
                 logger.error("Login failed")
                 message = f"""
 ❌ 철도 시스템 로그인 실패
@@ -147,7 +151,7 @@ class BackgroundReservationProcess:
 3. 철도 공식 사이트에서 직접 로그인을 시도해보세요
 4. 계정이 잠기지 않았는지 확인하세요
 
-🔗 공식 사이트: {settings.TRAIN_PAYMENT_URL}
+🔗 공식 사이트: {settings.TRAIN_BOOKING_URL}
 
 정보 수정이 필요하면 /cancel 후 다시 시작하세요.
 """
@@ -162,48 +166,24 @@ class BackgroundReservationProcess:
                 self._run_random_reservation()
                 return
 
-            # Consecutive seating: original logic
-            # Search and reserve
-            reservation = None
-            duplicate_notified = False
-            while True:
-                try:
-                    reservation = self.korail.search_and_reserve_loop(
-                        dep_date=self.dep_date,
-                        src_locate=self.src_locate,
-                        dst_locate=self.dst_locate,
-                        dep_time=self.dep_time,
-                        max_dep_time=self.max_dep_time,
-                        train_type=self.train_type,
-                        reserve_option=self.reserve_option,
-                        passenger_count=self.passenger_count,
-                        seat_strategy=self.seat_strategy
-                    )
-                    break
-                except DuplicateReservationError as e:
-                    # Duplicate detection - notify user once but continue searching
-                    if not duplicate_notified:
-                        logger.warning(f"Duplicate reservation detected (first time): {e}")
-                        message = f"""
-⚠️ 기존 예약 감지
-
-이미 동일한 열차에 대한 예약이 존재합니다.
-
-🔄 기존 예약이 취소될 때까지 대기하면서 계속 검색합니다...
-
-🔗 기존 예약 확인: {settings.TRAIN_PAYMENT_URL}
-
-💡 검색을 중단하려면 /cancel 명령어를 사용하세요.
-💡 기존 예약을 취소하면 자동으로 새 예약을 시도합니다.
-"""
-                        self._send_callback(message, status=2)  # status=2 for warning/info
-                        duplicate_notified = True
-
-                    logger.info("Duplicate reservation still active, waiting before retry...")
-                    time.sleep(self.korail.get_sleep_interval())
-                except requests.exceptions.RequestException as e:
-                    logger.error(f"Network error during reservation: {e}")
-                    message = f"""
+            try:
+                reservation = self.korail.search_and_reserve_loop(
+                    dep_date=self.dep_date,
+                    src_locate=self.src_locate,
+                    dst_locate=self.dst_locate,
+                    dep_time=self.dep_time,
+                    max_dep_time=self.max_dep_time,
+                    train_type=self.train_type,
+                    reserve_option=self.reserve_option,
+                    passenger_count=self.passenger_count,
+                    seat_strategy=self.seat_strategy
+                )
+            except (DuplicateReservationError, ReservationOutcomeUnknown) as error:
+                self._notify_reservation_review(error)
+                return
+            except requests.exceptions.RequestException as e:
+                logger.error(f"Network error during reservation: {e}")
+                message = f"""
 🌐 네트워크 오류
 
 철도 서버와 통신 중 오류가 발생했습니다.
@@ -215,13 +195,13 @@ class BackgroundReservationProcess:
 2. 잠시 후 다시 시도하세요 (/cancel 후 /start)
 3. 철도 서버가 점검 중일 수 있습니다
 
-🔗 공식 사이트 상태 확인: {settings.TRAIN_PAYMENT_URL}
+🔗 공식 사이트 상태 확인: {settings.TRAIN_BOOKING_URL}
 """
-                    self._send_callback(message, status=1)
-                    return
-                except ValueError as e:
-                    logger.error(f"Invalid data during reservation: {e}")
-                    message = f"""
+                self._send_callback(message, status=1)
+                return
+            except ValueError as e:
+                logger.error(f"Invalid data during reservation: {e}")
+                message = f"""
 ⚠️ 입력 데이터 오류
 
 입력하신 정보에 문제가 있습니다.
@@ -234,12 +214,12 @@ class BackgroundReservationProcess:
 3. 시간 형식을 확인하세요 (HHMMSS)
 4. /cancel 후 정확한 정보로 다시 시도하세요
 """
-                    self._send_callback(message, status=1)
-                    return
-                except Exception as e:
-                    # Catch any other unexpected errors from the loop
-                    logger.error(f"Unexpected error in reservation loop: {e}", exc_info=True)
-                    message = f"""
+                self._send_callback(message, status=1)
+                return
+            except Exception as e:
+                # Catch any other unexpected errors from the loop
+                logger.error(f"Unexpected error in reservation loop: {e}", exc_info=True)
+                message = f"""
 ❌ 예약 검색 중 예상치 못한 오류
 
 오류 유형: {type(e).__name__}
@@ -251,8 +231,8 @@ class BackgroundReservationProcess:
 
 로그에 자세한 정보가 기록되었습니다.
 """
-                    self._send_callback(message, status=1)
-                    return
+                self._send_callback(message, status=1)
+                return
 
             if reservation:
                 logger.info(f"Reservation successful: {reservation}")
@@ -262,7 +242,7 @@ class BackgroundReservationProcess:
                 total_seats = getattr(reservation, '_total_seats', self.passenger_count)
 
                 # Build success message
-                payment_guide = f"""⚠️ 중요: {settings.PAYMENT_TIMEOUT_MINUTES}분 내에 결제를 완료하지 않으면 자동 취소됩니다!
+                payment_guide = f"""⏰ {deadline_text(reservation_deadline(reservation))}
 
 📱 [가장 빠른 방법] 스마트폰 공식 승차권 앱
    1. 스마트폰 앱 실행 (자동 로그인)
@@ -273,7 +253,7 @@ class BackgroundReservationProcess:
    🔗 바로가기: {settings.TRAIN_PAYMENT_URL}
    (로그인 ➡️ 나의 티켓/예약 승차권 ➡️ 결제)
 
-💡 결제 완료 후 아무 메시지나 입력하시면 리마인더 알림이 중단됩니다."""
+💡 결제 완료 후 ‘결제완료’를 입력하시면 리마인더 알림이 중단됩니다."""
 
                 if is_random and total_seats > 1:
                     all_reservations = getattr(reservation, '_all_reservations', [reservation])
@@ -309,11 +289,6 @@ class BackgroundReservationProcess:
                         extra_info.append(f"🎫 예약번호: {reservation.rsv_id}")
                     if hasattr(reservation, 'price') and reservation.price:
                         extra_info.append(f"💰 결제금액: {reservation.price:,}원")
-                    if hasattr(reservation, 'buy_limit_time') and reservation.buy_limit_time:
-                        limit_t = str(reservation.buy_limit_time)
-                        if len(limit_t) >= 4:
-                            extra_info.append(f"⏰ 결제기한: {limit_t[:2]}시 {limit_t[2:4]}분까지")
-
                     extra_str = ("\n" + "\n".join(extra_info)) if extra_info else ""
 
                     message = f"""
@@ -335,7 +310,10 @@ class BackgroundReservationProcess:
                     status=0,
                     is_multi=is_random and total_seats > 1,
                     total_seats=total_seats,
-                    seat_strategy=self.seat_strategy
+                    seat_strategy=self.seat_strategy,
+                    reservation_id=getattr(reservation, "rsv_id", None),
+                    deadline=reservation_deadline(reservation),
+                    trip_reservation=reservation,
                 )
 
                 # Note: Payment reminders will be started by main app after receiving callback
@@ -351,18 +329,7 @@ class BackgroundReservationProcess:
                     )
                     self._send_callback(message, status=1)
                 elif self.korail.is_waf_max_exceeded():
-                    cooldown_min = max(1, int(self.korail.last_waf_cooldown_seconds // 60))
-                    message = f"""🛑 철도 시스템 방화벽 제한 지속으로 탐색 자동 중단
-
-단계적 쿨다운(마지막 {cooldown_min}분) 후 재시도했으나 여전히 차단이 유지되고 있습니다.
-감지 오류: {self.korail.last_waf_error}
-
-추가 요청을 막기 위해 세션에서 로그아웃하고 예약 탐색을 종료했습니다.
-
-💡 조치 방법:
-1. 집 공유기 재부팅(또는 MAC 변경)으로 새 공인 IP를 받으시거나
-2. 잠시(30분~1시간) 대기 후 /start로 다시 시도해주세요."""
-                    self._send_callback(message, status=1)
+                    self._notify_access_denied()
                 else:
                     message = """
 알수 없는 오류로 예약에 실패했습니다. 처음부터 다시 시도해주세요.
@@ -396,11 +363,11 @@ class BackgroundReservationProcess:
 3. 철도 공식 사이트가 정상 작동하는지 확인하세요
 4. /cancel 후 다시 시도하세요
 
-🔗 공식 사이트 확인: {settings.TRAIN_PAYMENT_URL}
+🔗 공식 사이트 확인: {settings.TRAIN_BOOKING_URL}
 """
             self._send_callback(message, status=1)
 
-        logger.info(f"Reservation process ended for {self.username}")
+        logger.info("Reservation process ended")
 
     def _update_multi_reservation_status(self, seat_index: int, reservation, total_seats: int) -> None:
         """
@@ -414,8 +381,8 @@ class BackgroundReservationProcess:
             total_seats: Total number of seats being reserved
         """
         try:
-            now = datetime.now()
-            expires_at = now + timedelta(minutes=settings.PAYMENT_TIMEOUT_MINUTES)
+            now = now_kst()
+            expires_at = reservation_deadline(reservation)
 
             # Get existing status or create new
             multi_status = self.storage.get_multi_reservation_status(self.chat_id)
@@ -443,7 +410,7 @@ class BackgroundReservationProcess:
                 reservation_obj=reservation,
                 reserved_at=now,
                 expires_at=expires_at,
-                status=ReservationPaymentStatus.PENDING,
+                status=ReservationPaymentStatus.PENDING if expires_at else ReservationPaymentStatus.CHECK_REQUIRED,
                 seat_number=seat_index + 1,
                 train_info=str(reservation)
             )
@@ -468,8 +435,7 @@ class BackgroundReservationProcess:
             total_seats: Total number of seats reserved
         """
         try:
-            now = datetime.now()
-            expires_at = now + timedelta(minutes=settings.PAYMENT_TIMEOUT_MINUTES)
+            now = now_kst()
 
             # Create SingleReservationInfo for each reservation
             reservation_infos = []
@@ -477,12 +443,13 @@ class BackgroundReservationProcess:
                 # Extract reservation ID (try to get from korail2 object)
                 rsv_id = getattr(res, 'rsv_id', f"unknown_{i+1}")
 
+                expires_at = reservation_deadline(res)
                 info = SingleReservationInfo(
                     reservation_id=rsv_id,
                     reservation_obj=res,
                     reserved_at=now,
                     expires_at=expires_at,
-                    status=ReservationPaymentStatus.PENDING,
+                    status=ReservationPaymentStatus.PENDING if expires_at else ReservationPaymentStatus.CHECK_REQUIRED,
                     seat_number=i + 1,
                     train_info=str(res)
                 )
@@ -509,7 +476,8 @@ class BackgroundReservationProcess:
             logger.error(f"Failed to create MultiReservationStatus: {e}", exc_info=True)
 
     def _send_callback(self, message: str, status: int = 0, is_multi: bool = False,
-                       total_seats: int = 1, seat_strategy: str = "consecutive"):
+                       total_seats: int = 1, seat_strategy: str = "consecutive", reservation_id=None,
+                       deadline=None, trip_reservation=None):
         """
         Send callback to main app.
 
@@ -531,6 +499,19 @@ class BackgroundReservationProcess:
                 "seatStrategy": seat_strategy
             }
 
+            if trip_reservation is not None:
+                try:
+                    trip = reservation_schedule(trip_reservation, self.dep_date, self.src_locate, self.dst_locate)
+                    item = TripAlerts(self.storage, self.telegram).save(self.chat_id, trip, "off")
+                    if item:
+                        params["tripId"] = item["id"]
+                except Exception:
+                    logger.exception("Could not prepare optional trip alerts")
+            if deadline:
+                params["buyLimitDate"] = deadline.strftime("%Y%m%d")
+                params["buyLimitTime"] = deadline.strftime("%H%M%S")
+            if reservation_id:
+                params["reservationId"] = str(reservation_id)
             session = requests.session()
             response = session.get(callback_url, params=params, verify=False, timeout=10)
 
@@ -556,7 +537,7 @@ class BackgroundReservationProcess:
         Flow for each seat:
         1. Search and reserve one seat
         2. Send notification to user
-        3. Wait for payment confirmation (up to 10 minutes)
+        3. Wait for payment confirmation until the seat deadline
         4. Proceed to next seat
         """
         total_seats = self.passenger_count
@@ -568,6 +549,9 @@ class BackgroundReservationProcess:
             # Reserve one seat (don't set current_seat_index yet!)
             try:
                 reservation = self._reserve_single_seat_random(seat_index)
+            except (DuplicateReservationError, ReservationOutcomeUnknown) as error:
+                self._notify_reservation_review(error)
+                return
             except Exception as e:
                 logger.error(f"Failed to reserve seat {seat_index + 1}: {e}", exc_info=True)
                 error_msg = f"""
@@ -582,18 +566,7 @@ class BackgroundReservationProcess:
 
             if not reservation:
                 if self.korail.is_waf_max_exceeded():
-                    cooldown_min = max(1, int(settings.WAF_COOLDOWN_SECONDS // 60))
-                    error_msg = f"""🛑 철도 시스템 방화벽 제한 지속으로 탐색 자동 중단
-
-{cooldown_min}분 쿨다운 후 재시도했으나 여전히 차단이 유지되고 있습니다.
-감지 오류: {self.korail.last_waf_error}
-
-추가 요청을 막기 위해 세션에서 로그아웃하고 예약 탐색을 종료했습니다.
-
-💡 조치 방법:
-1. 집 공유기 재부팅(또는 MAC 변경)으로 새 공인 IP를 받으시거나
-2. 다른 네트워크 환경으로 전환 후 /start로 다시 시도해주세요."""
-                    self._send_callback(error_msg, status=1)
+                    self._notify_access_denied()
                     return
                 else:
                     logger.error(f"No reservation returned for seat {seat_index + 1}")
@@ -602,12 +575,14 @@ class BackgroundReservationProcess:
                     return
 
             # Save partial reservation
+            deadline = reservation_deadline(reservation)
             reservation_data = {
                 "seat_index": seat_index,
                 "train_info": str(reservation),
-                "reserved_at": datetime.now().isoformat()
+                "reserved_at": now_kst().isoformat(),
+                "deadline_text": deadline_text(deadline),
             }
-            self.storage.save_partial_reservation(self.chat_id, seat_index, reservation_data)
+            self.storage.save_partial_reservation(self.chat_id, seat_index, reservation_data, deadline=deadline)
             logger.info(f"✅ Seat {seat_index + 1} reserved and saved to Redis")
 
             # Create or update MultiReservationStatus for reminder service
@@ -618,7 +593,8 @@ class BackgroundReservationProcess:
 
             # NOW set current seat index for payment waiting
             # This prevents "결제 대기중" message before reservation succeeds
-            self.storage.set_current_seat_index(self.chat_id, seat_index)
+            if seat_index < total_seats - 1 and seconds_left(deadline):
+                self.storage.set_current_seat_index(self.chat_id, seat_index, deadline=deadline)
 
             # Send notification to user
             message = self._build_partial_reservation_message(
@@ -626,34 +602,32 @@ class BackgroundReservationProcess:
                 total_seats,
                 reservation
             )
-            self._send_callback(message, status=2, seat_strategy=self.seat_strategy)  # status=2: partial success
+            self._send_callback(message, status=2, seat_strategy=self.seat_strategy, trip_reservation=reservation)
 
             # Wait for payment confirmation (or timeout)
             if seat_index < total_seats - 1:  # Not the last seat
                 logger.info(f"⏳ Waiting for payment confirmation for seat {seat_index + 1}...")
-                payment_confirmed = self.storage.wait_for_payment(
+                remaining = seconds_left(deadline)
+                payment_confirmed = remaining and self.storage.wait_for_payment(
                     self.chat_id,
                     seat_index,
-                    timeout=600  # 10 minutes
+                    timeout=remaining
                 )
 
                 # Always clear current seat index when waiting ends
                 self.storage.set_current_seat_index(self.chat_id, None)
 
-                if payment_confirmed:
+                if payment_confirmed and seconds_left(deadline):
                     self.multi_reminder.mark_seat_paid(int(self.chat_id), seat_index + 1)
                     logger.info(f"✅ Payment confirmed for seat {seat_index + 1}")
                     # Confirmation message already sent immediately to user by webhook handler
                 else:
                     logger.warning(f"⏱ Payment timeout for seat {seat_index + 1}")
-                    timeout_msg = f"""
-⏱ {seat_index + 1}번째 좌석 결제 시간 초과
-
-10분이 지났습니다. 다음 좌석 예약을 진행합니다.
-
-⚠️ 미결제 좌석은 자동 취소될 수 있으니 빠르게 결제해주세요!
-"""
-                    self.telegram.send_message(self.chat_id, timeout_msg)
+                    self._send_callback(
+                        f"⏱ {seat_index + 1}번째 좌석 결제 여부를 확인할 수 없어 다음 좌석 탐색을 중단했습니다. "
+                        "코레일+에서 예약과 발권 내역을 확인해 주세요.", status=3
+                    )
+                    return
 
                 # Brief pause before next reservation
                 logger.info("Waiting 3 seconds before next reservation...")
@@ -685,7 +659,6 @@ class BackgroundReservationProcess:
 
         attempts = 0
         max_attempts = None  # Infinite
-        duplicate_notified = False  # Track if we already notified about duplicate
         last_heartbeat_time = time.time()
 
         while True:
@@ -720,6 +693,8 @@ class BackgroundReservationProcess:
                 elif is_summary:
                     logger.debug(f"📊 Attempt #{attempts}: no trains found, retrying...")
             except Exception as e:
+                if self.korail.is_waf_max_exceeded():
+                    return None
                 logger.error(f"❌ Search failed (attempt #{attempts}): {e}", exc_info=True)
                 time.sleep(self.korail.get_sleep_interval())
                 continue
@@ -732,7 +707,6 @@ class BackgroundReservationProcess:
                 continue
 
             # Try to reserve (trains found = rare, always log)
-            duplicate_found = False
             for idx, train in enumerate(trains, 1):
                 logger.info(f"🚂 Trying train {idx}/{len(trains)}: {train}")
 
@@ -742,29 +716,9 @@ class BackgroundReservationProcess:
                     passenger_count=1
                 )
 
-                if reservation == "DUPLICATE":
-                    # Duplicate reservation exists - notify user once and keep retrying
-                    logger.warning(f"⚠️ Duplicate reservation detected for seat {seat_index + 1}")
-                    duplicate_found = True
-
-                    if not duplicate_notified:
-                        # Send notification only once
-                        self.telegram.send_message(
-                            self.chat_id,
-                            f"⚠️ {seat_index + 1}번째 좌석 예약 시도 중 기존 예약 감지\n\n"
-                            f"이미 해당 시간에 예약된 좌석이 있습니다.\n"
-                            f"기존 예약이 취소될 때까지 10초마다 재시도합니다.\n\n"
-                            f"🔗 기존 예약 확인: {settings.KORAIL_PAYMENT_URL}\n\n"
-                            f"💡 검색을 중단하려면 /cancel 명령어를 사용하세요.\n"
-                            f"💡 기존 예약을 취소하면 자동으로 새 예약을 시도합니다."
-                        )
-                        duplicate_notified = True
-                        logger.info(f"📢 Duplicate notification sent for seat {seat_index + 1}")
-
-                    # Continue to next train
-                    continue
-
-                elif reservation:
+                if self.korail.is_waf_max_exceeded():
+                    return None
+                if reservation:
                     logger.info(f"✅ Seat {seat_index + 1} reserved after {attempts} search attempts!")
                     logger.info(f"🎉 Successfully reserved: {reservation}")
                     return reservation
@@ -772,12 +726,7 @@ class BackgroundReservationProcess:
                     logger.info(f"  ❌ Train {idx} failed (sold out or unavailable)")
 
             # All trains in this search failed
-            if duplicate_found:
-                logger.info(f"⚠️ Duplicate reservation detected, waiting 10s before retry...")
-                time.sleep(10)  # Wait 10 seconds when duplicate found
-            else:
-                logger.debug(f"All {len(trains)} trains sold out in attempt #{attempts}")
-                time.sleep(self.korail.get_sleep_interval())
+            time.sleep(self.korail.get_sleep_interval())
 
     def _build_partial_reservation_message(self, seat_index: int, total_seats: int, reservation) -> str:
         """Build message for partial reservation success."""
@@ -786,11 +735,6 @@ class BackgroundReservationProcess:
             extra_info.append(f"🎫 예약번호: {reservation.rsv_id}")
         if hasattr(reservation, 'price') and reservation.price:
             extra_info.append(f"💰 결제금액: {reservation.price:,}원")
-        if hasattr(reservation, 'buy_limit_time') and reservation.buy_limit_time:
-            limit_t = str(reservation.buy_limit_time)
-            if len(limit_t) >= 4:
-                extra_info.append(f"⏰ 결제기한: {limit_t[:2]}시 {limit_t[2:4]}분까지")
-
         extra_str = ("\n" + "\n".join(extra_info)) if extra_info else ""
 
         return f"""
@@ -800,7 +744,7 @@ class BackgroundReservationProcess:
 {reservation}{extra_str}
 ━━━━━━━━━━━━━━━━━━━━
 
-⚠️ {settings.PAYMENT_TIMEOUT_MINUTES}분 내에 결제를 완료하지 않으면 자동 취소됩니다!
+⏰ {deadline_text(reservation_deadline(reservation))}
 
 📱 [가장 빠른 방법] 스마트폰 공식 승차권 앱
    1. 스마트폰 앱 실행 (자동 로그인)
@@ -810,14 +754,13 @@ class BackgroundReservationProcess:
 🌐 [웹 브라우저 결제]
    🔗 바로가기: {settings.TRAIN_PAYMENT_URL}
 
-💡 결제 후 아무 메시지나 보내면 다음 좌석 예약이 즉시 시작됩니다.
-(10분 동안 메시지가 없어도 자동으로 다음 좌석 예약을 진행합니다)
+💡 결제 후 ‘결제완료’를 보내 주세요. 다음 좌석은 확인 후에만 탐색합니다.
 """
 
     def _build_final_random_message(self, all_reservations: list, total_seats: int) -> str:
         """Build final message for all random reservations complete."""
         reservation_details = "\n".join([
-            f"좌석 {i+1}: {r.get('train_info', 'N/A')}"
+            f"좌석 {i+1}: {r.get('train_info', 'N/A')} · {r.get('deadline_text', '기한 확인 필요')}"
             for i, r in enumerate(all_reservations)
         ])
 
@@ -832,7 +775,7 @@ class BackgroundReservationProcess:
 ━━━━━━━━━━━━━━━━━━━━
 
 ⚠️ 중요 안내:
-• 모든 좌석을 {settings.PAYMENT_TIMEOUT_MINUTES}분 내 결제해야 합니다! (미결제 시 자동 취소)
+• 코레일+에서 좌석별 결제 기한과 발권 내역을 확인해 주세요.
 
 📱 [가장 빠른 방법] 스마트폰 공식 승차권 앱
    1. 스마트폰 앱 실행 ➡️ 하단 [승차권 확인/장바구니]
@@ -844,18 +787,22 @@ class BackgroundReservationProcess:
 ✅ 축하합니다! 🎊
 """
 
-    def _on_waf_block(self, err_str: str, block_count: int) -> None:
-        """Handle WAF block detection by notifying user and entering stepped cooldown."""
-        if block_count < settings.WAF_MAX_CONSECUTIVE_BLOCKS:
-            cooldown_min = max(1, int(self.korail.last_waf_cooldown_seconds // 60))
-            msg = f"""⚠️ 철도 모바일 방화벽 제한 감지 ({block_count}차 서킷 브레이커)
+    def _notify_reservation_review(self, error):
+        reason = ("동일한 열차의 기존 예약이 있습니다." if isinstance(error, DuplicateReservationError)
+                  else "예약 요청의 처리 결과를 확인할 수 없습니다.")
+        self._send_callback(
+            f"⚠️ {reason} 중복 예매를 막기 위해 탐색을 중단했습니다.\n"
+            "미결제 건은 ‘예약 조회·결제’, 결제한 건은 ‘발권 승차권 확인’을 열어 주세요.",
+            status=3,
+        )
 
-철도 보안 시스템에 의해 일시적인 요청 제한(403/-2000)이 발생했습니다.
-IP 차단 연장을 방지하기 위해 {cooldown_min}분 동안 탐색을 일시 중단(쿨다운)합니다.
-
-⏱ {cooldown_min}분 후 새 세션으로 1회 안전하게 재시도합니다.
-💡 즉시 취소하시려면 /cancel을 입력하세요."""
-            self._send_callback(msg, status=2)
+    def _notify_access_denied(self):
+        self._send_callback(
+            f"🛑 요청 거부 ({self.korail.last_waf_error})\n자동 탐색을 종료했습니다.\n"
+            "매진 여부나 예약 결과는 확인되지 않았습니다. 다시 예매하기 전에 기존 예약과 발권 내역을 "
+            "확인해 주세요. 공식 앱에서도 같은 문제가 발생하면 코레일 고객센터에 문의해 주세요.",
+            status=3,
+        )
 
     def _on_maintenance(self, is_active: bool, message: str) -> None:
         """Handle Korail server maintenance events."""
